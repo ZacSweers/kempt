@@ -7,6 +7,17 @@ on:
 
 jobs:
   check:
+    # Keep the required status name stable as the build matrix changes.
+    needs: build
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every build to pass
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: test "$BUILD_RESULT" = success
+
+  build:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
