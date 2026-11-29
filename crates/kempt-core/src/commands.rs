@@ -170,11 +170,10 @@ impl PartialFormattingOptions {
             .enabled_formatters()
             .map(PartialFormatter::supported_description)
             .collect();
-        match descriptions.as_slice() {
-            [] => "no files".to_string(),
-            [only] => (*only).to_string(),
-            [first, second] => format!("{first} and {second}"),
-            _ => descriptions.join(", "),
+        if descriptions.is_empty() {
+            "no files".to_string()
+        } else {
+            descriptions.join(" and ")
         }
     }
 }
