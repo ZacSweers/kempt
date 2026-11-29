@@ -51,6 +51,7 @@ running `kempt install-hook`.
 - `process_output.rs`: capture of subprocess output for one execution.
 - `formatters.rs`: command-line builders for ktfmt and gjf, plus the
   process runners for JVM jars and native binaries.
+- `rustfmt.rs`: per-file `rustfmt` runs with the owning package's edition.
 - `pipeline.rs`: orchestration of the in-process steps (license header,
   whitespace) on a single file's contents.
 - `hook.rs`: partial-staging detection and pre-commit installer.

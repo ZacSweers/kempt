@@ -3,7 +3,7 @@
 //! Subcommand implementations. Glue between the lower-level modules.
 
 use crate::cache::ktfmt::{self, Platform, RuntimeKind};
-use crate::command_args;
+
 use crate::config::{Config, Gjf, HookMode, Ktfmt, NativeMode, ToolSource};
 use crate::formatter_cache::{Cache, Downloader, GjfFlavor};
 use crate::formatters::{self, ArgfileSyntax};
@@ -14,13 +14,13 @@ use crate::license::SourceKind;
 use crate::paths::{self, Scope};
 use crate::pipeline::{self, Headers};
 use crate::process_output::Capture;
+use crate::rustfmt::{self, Rustfmt};
 use anyhow::{anyhow, Context, Result};
 use globset::GlobSet;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 const EXPERIMENTAL_PARTIAL_GJF_ENV: &str = "KEMPT_EXPERIMENTAL_PARTIAL_GJF";
 const EXPERIMENTAL_PARTIAL_KTFMT_ENV: &str = "KEMPT_EXPERIMENTAL_PARTIAL_KTFMT";
@@ -1142,104 +1142,34 @@ fn apply_rustfmt(
         return Ok(());
     }
 
-    if options.check {
-        // `cargo fmt` checks the whole package along with the given files, so
-        // `-l` lists every unformatted file and only selected ones are reported.
-        let selected: BTreeSet<&PathBuf> = rust_files.iter().collect();
-        let canonical_root = repo_root
-            .canonicalize()
-            .with_context(|| format!("canonicalize {}", repo_root.display()))?;
-        let fixed_args = cargo_fmt_args(true);
-        for chunk in command_args::path_chunks(&fixed_args, &rust_files) {
-            let output = cargo_fmt(repo_root, true, chunk)?;
-            options.capture.record("cargo fmt", &output, false, false);
-            if output.status.success() {
-                continue;
-            }
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let listed: Vec<&str> = stdout
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .collect();
-            if listed.is_empty() && stderr.trim().is_empty() {
-                return Err(formatter_failure("cargo fmt", output));
-            }
-            for line in listed {
-                // rustfmt prints absolute paths, possibly through symlinks.
-                let path = Path::new(line);
-                let rel = path
-                    .strip_prefix(repo_root)
-                    .or_else(|_| path.strip_prefix(&canonical_root));
-                match rel {
-                    // Files outside the selection are not this check's concern.
-                    Ok(rel) => {
-                        if let Some(selected) = selected.get(&rel.to_path_buf()) {
-                            outcome.check_failed = true;
-                            outcome.changed.insert((*selected).clone());
-                        }
-                    }
-                    // Fail closed on output that is not a plain path, such as
-                    // "Incorrect newline style in <path>".
-                    Err(_) => {
-                        outcome.check_failed = true;
-                        formatters::append_line(&mut outcome.parse_errors, line);
-                    }
+    let mut rustfmt = Rustfmt::new(repo_root, options.capture);
+    for rel in rust_files {
+        let abs = repo_root.join(&rel);
+        let original = std::fs::read(&abs).with_context(|| format!("read {}", abs.display()))?;
+        match rustfmt.format(&rel, &original)? {
+            rustfmt::Outcome::Formatted(formatted) => {
+                if formatted == original {
+                    continue;
                 }
+                if options.check {
+                    outcome.check_failed = true;
+                } else {
+                    std::fs::write(&abs, formatted)
+                        .with_context(|| format!("write {}", abs.display()))?;
+                }
+                outcome.changed.insert(rel);
             }
-            if !stderr.trim().is_empty() {
+            rustfmt::Outcome::Failed(diagnostic) => {
+                if !options.check {
+                    return Err(anyhow!("rustfmt failed:\n{diagnostic}"));
+                }
                 outcome.check_failed = true;
-                formatters::append_line(&mut outcome.parse_errors, stderr.trim());
+                outcome.changed.insert(rel);
+                formatters::append_line(&mut outcome.parse_errors, &diagnostic);
             }
         }
-    } else {
-        let abs_files: Vec<PathBuf> = rust_files.iter().map(|p| repo_root.join(p)).collect();
-        let before = snapshot_files(&abs_files)?;
-        let fixed_args = cargo_fmt_args(false);
-        for chunk in command_args::path_chunks(&fixed_args, &rust_files) {
-            let output = cargo_fmt(repo_root, false, chunk)?;
-            options.capture.record("cargo fmt", &output, false, false);
-            if !output.status.success() {
-                return Err(formatter_failure("cargo fmt", output));
-            }
-        }
-        merge_format_changes(outcome, repo_root, before)?;
     }
     Ok(())
-}
-
-fn cargo_fmt(repo_root: &Path, check: bool, files: &[PathBuf]) -> Result<std::process::Output> {
-    let mut cmd = Command::new("cargo");
-    cmd.args(cargo_fmt_args(check));
-    cmd.current_dir(repo_root);
-    for file in files {
-        cmd.arg(file);
-    }
-    cmd.stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .context("spawn cargo fmt failed")
-}
-
-/// Arguments before the file list. In check mode, rustfmt's `-l` prints the
-/// path of each file that needs formatting.
-fn cargo_fmt_args(check: bool) -> Vec<OsString> {
-    if check {
-        ["fmt", "--check", "--", "-l"].map(OsString::from).to_vec()
-    } else {
-        ["fmt", "--"].map(OsString::from).to_vec()
-    }
-}
-
-fn formatter_failure(tool: &str, output: std::process::Output) -> anyhow::Error {
-    let code = output.status.code().unwrap_or(-1);
-    let details = formatters::output_details(&output);
-    if details.is_empty() {
-        anyhow!("{tool} failed (exit {code})")
-    } else {
-        anyhow!("{tool} failed (exit {code}):\n{details}")
-    }
 }
 
 fn partial_formatter_targets(
@@ -2298,6 +2228,39 @@ diff --git a/Foo.java b/Foo.java\n\
         .unwrap();
         assert_eq!(out.changed, BTreeSet::from([PathBuf::from("src/dirty.rs")]));
         assert!(out.check_failed);
+    }
+
+    #[test]
+    fn rustfmt_format_leaves_unselected_modules_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "Cargo.toml",
+            "[package]\nname = \"kempt-rust-children-test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(root, "src/lib.rs", "mod child;\npub fn root()->i32{1}\n");
+        write(root, "src/child.rs", "pub fn child()->i32{2}\n");
+        let cfg = config_rustfmt_only();
+        let git = FakeGit::new(root);
+        let cache = Cache::new(root.join(".cache"));
+        let dl = FakeDownloader::new(b"".to_vec());
+        let scope = Scope::Explicit {
+            files: vec![PathBuf::from("src/lib.rs")],
+            force: false,
+        };
+
+        let out = run_format(&cfg, &git, &cache, &dl, scope, false, 2026).unwrap();
+
+        assert_eq!(out.changed, BTreeSet::from([PathBuf::from("src/lib.rs")]));
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            "mod child;\npub fn root() -> i32 {\n    1\n}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/child.rs")).unwrap(),
+            "pub fn child()->i32{2}\n"
+        );
     }
 
     #[test]
