@@ -39,35 +39,29 @@ pub trait VersionFetcher {
 
 pub struct UreqVersionFetcher;
 
+/// Latest release version of the GitHub repo `owner/name`, without a `v` prefix.
+fn latest_github_release(repo: &str) -> Result<String> {
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let body = ureq::get(&url)
+        .header("User-Agent", "kempt")
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .with_context(|| format!("GET {url}"))?
+        .into_body()
+        .read_to_string()
+        .context("read github releases body")?;
+    let tag = extract_json_string_field(&body, "tag_name")
+        .ok_or_else(|| anyhow!("could not find `tag_name` in GitHub response from {url}"))?;
+    Ok(tag.trim_start_matches('v').to_string())
+}
+
 impl VersionFetcher for UreqVersionFetcher {
     fn latest_ktfmt(&self) -> Result<String> {
-        let url = "https://api.github.com/repos/kotlin/ktfmt/releases/latest";
-        let body = ureq::get(url)
-            .header("User-Agent", "kempt")
-            .header("Accept", "application/vnd.github+json")
-            .call()
-            .with_context(|| format!("GET {url}"))?
-            .into_body()
-            .read_to_string()
-            .context("read github releases body")?;
-        let tag = extract_json_string_field(&body, "tag_name")
-            .ok_or_else(|| anyhow!("could not find `tag_name` in GitHub response from {url}"))?;
-        Ok(tag.trim_start_matches('v').to_string())
+        latest_github_release("kotlin/ktfmt")
     }
 
     fn latest_gjf(&self) -> Result<String> {
-        let url = "https://api.github.com/repos/google/google-java-format/releases/latest";
-        let body = ureq::get(url)
-            .header("User-Agent", "kempt")
-            .header("Accept", "application/vnd.github+json")
-            .call()
-            .with_context(|| format!("GET {url}"))?
-            .into_body()
-            .read_to_string()
-            .context("read github releases body")?;
-        let tag = extract_json_string_field(&body, "tag_name")
-            .ok_or_else(|| anyhow!("could not find `tag_name` in GitHub response from {url}"))?;
-        Ok(tag.trim_start_matches('v').to_string())
+        latest_github_release("google/google-java-format")
     }
 
     fn latest_gradle_dependencies_sorter(&self) -> Result<String> {
