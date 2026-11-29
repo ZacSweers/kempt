@@ -749,11 +749,7 @@ pub fn run_vendor(
     downloader: &dyn Downloader,
     target_dir: &Path,
 ) -> Result<VendorOutcome> {
-    let abs_target = if target_dir.is_absolute() {
-        target_dir.to_path_buf()
-    } else {
-        repo_root.join(target_dir)
-    };
+    let abs_target = repo_root.join(target_dir);
     std::fs::create_dir_all(&abs_target)
         .with_context(|| format!("create {}", abs_target.display()))?;
 
@@ -816,11 +812,8 @@ fn copy_into(
     let dest = abs_target.join(filename);
     std::fs::copy(src, &dest)
         .with_context(|| format!("copy {} -> {}", src.display(), dest.display()))?;
-    let config_value = if rel_target.is_absolute() {
-        dest.clone()
-    } else {
-        rel_target.join(filename)
-    };
+    let config_value = rel_target.join(filename);
+
     Ok(VendorEntry {
         tool,
         version: version.to_string(),

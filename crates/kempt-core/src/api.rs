@@ -13,7 +13,7 @@ use crate::git::{GitContext, RealGit};
 use crate::process_output::Capture;
 use crate::{hook, operations, paths, upgrade};
 use anyhow::{bail, Result};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub use crate::operations::{
     CheckContext, FormatOutcome, PartialFormattingOptions as HookOptions, VendorEntry,
@@ -135,7 +135,7 @@ impl ExecutionContext<'static> {
         if !working_directory.is_absolute() {
             bail!("execution directory must be absolute");
         }
-        let root = absolute_from(&working_directory, cache.root());
+        let root = working_directory.join(cache.root());
         Ok(Self {
             working_directory,
             cache: Cache::new(root),
@@ -277,7 +277,8 @@ fn dispatch(
     if !cwd.is_absolute() {
         bail!("execution directory must be absolute");
     }
-    let cache = formatter_cache::Cache::new(absolute_from(cwd, context.cache.root()));
+    // `join` keeps absolute paths unchanged.
+    let cache = formatter_cache::Cache::new(cwd.join(context.cache.root()));
     let runtime = operations::Runtime {
         year: context.year,
         capture,
@@ -306,7 +307,7 @@ fn dispatch(
     let config_path = request
         .config
         .as_ref()
-        .map(|path| absolute_from(cwd, path))
+        .map(|path| cwd.join(path))
         .unwrap_or_else(|| git.root().join(CONFIG_FILE));
     match &request.command {
         Command::InstallHook(options) => {
@@ -439,14 +440,6 @@ fn format(
         context: check_context,
         check,
     })
-}
-
-fn absolute_from(directory: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.into()
-    } else {
-        directory.join(path)
-    }
 }
 
 fn current_year() -> u32 {

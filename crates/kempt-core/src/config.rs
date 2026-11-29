@@ -87,11 +87,7 @@ impl PathList {
 }
 
 fn load_glob_file(repo_root: &Path, p: &Path) -> Result<Vec<String>> {
-    let abs = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        repo_root.join(p)
-    };
+    let abs = repo_root.join(p);
     let contents = std::fs::read_to_string(&abs)
         .with_context(|| format!("read glob file {}", abs.display()))?;
     Ok(contents
@@ -560,12 +556,7 @@ fn validate_source_xor(
 
 fn resolve_source(version: Option<&str>, path: Option<&Path>, repo_root: &Path) -> ToolSource {
     if let Some(p) = path {
-        let abs = if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            repo_root.join(p)
-        };
-        ToolSource::Local(abs)
+        ToolSource::Local(repo_root.join(p))
     } else {
         ToolSource::Cached(version.expect("validated").to_string())
     }
@@ -585,11 +576,8 @@ fn resolve_catalog_ref(
     default_key: &str,
     cache: &mut HashMap<PathBuf, ParsedCatalog>,
 ) -> Result<String> {
-    let abs = if r.file.is_absolute() {
-        r.file.clone()
-    } else {
-        repo_root.join(&r.file)
-    };
+    let abs = repo_root.join(&r.file);
+
     if !cache.contains_key(&abs) {
         cache.insert(abs.clone(), load_catalog(&abs)?);
     }
