@@ -44,11 +44,12 @@ impl FormatOutcome {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 struct FormatOptions<'a> {
     capture: &'a Capture,
     check: bool,
-    ignore_excludes: bool,
+    /// Built once per run and shared by every formatting step.
+    scopes: &'a ToolScopes,
 }
 
 /// Inputs shared by formatting steps during one command execution.
@@ -94,15 +95,16 @@ pub(crate) fn run_format_with_runtime(
     runtime: &Runtime<'_>,
 ) -> Result<FormatOutcome> {
     let force = matches!(scope, Scope::Explicit { force: true, .. });
-    let options = FormatOptions {
-        capture: runtime.capture,
-        check,
-        ignore_excludes: force,
-    };
     let candidates = collect_candidates(git, &scope, config)?;
     if candidates.is_empty() {
         return Ok(FormatOutcome::default());
     }
+    let scopes = ToolScopes::build(config, git.root(), force)?;
+    let options = FormatOptions {
+        capture: runtime.capture,
+        check,
+        scopes: &scopes,
+    };
     let mut outcome = apply_pipeline(config, git.root(), &candidates, options, runtime.year)?;
     apply_external_formatters(
         config,
@@ -293,6 +295,12 @@ pub(crate) fn run_hook_with_runtime(
         return Ok(FormatOutcome::default());
     }
     let check_mode = matches!(config.hook.mode, HookMode::Check);
+    let scopes = ToolScopes::build(config, git.root(), false)?;
+    let options = FormatOptions {
+        capture: runtime.capture,
+        check: check_mode,
+        scopes: &scopes,
+    };
     let mut normal_candidates = candidates.clone();
     let mut partial_pipeline_files: Vec<PathBuf> = Vec::new();
     let mut partial_targets: Vec<(PartialFormatter, Vec<PathBuf>)> = Vec::new();
@@ -301,16 +309,16 @@ pub(crate) fn run_hook_with_runtime(
         match hook::check_partial_staging(git, &candidates)? {
             StagingCheck::Safe => {}
             StagingCheck::PartialStage { files } => {
-                let plan = partial_formatting_plan(config, git.root(), &files, partial_options)?;
+                let plan = partial_formatting_plan(config, &scopes, &files, partial_options);
                 if plan.unhandled.is_empty() {
                     normal_candidates.retain(|p| !plan.handled.contains(p));
                     partial_pipeline_files = plan.handled.into_iter().collect();
                     partial_targets = partial_formatter_targets(
                         config,
-                        git.root(),
+                        &scopes,
                         &partial_pipeline_files,
                         partial_options,
-                    )?;
+                    );
                 } else {
                     return Err(crate::commands::HookFailure {
                         detail: hook::format_partial_stage_error(&plan.unhandled),
@@ -322,28 +330,14 @@ pub(crate) fn run_hook_with_runtime(
         }
     }
 
-    let mut outcome = apply_pipeline(
-        config,
-        git.root(),
-        &normal_candidates,
-        FormatOptions {
-            capture: runtime.capture,
-            check: check_mode,
-            ignore_excludes: false,
-        },
-        year,
-    )?;
+    let mut outcome = apply_pipeline(config, git.root(), &normal_candidates, options, year)?;
     apply_external_formatters(
         config,
         cache,
         downloader,
         git.root(),
         &normal_candidates,
-        FormatOptions {
-            capture: runtime.capture,
-            check: check_mode,
-            ignore_excludes: false,
-        },
+        options,
         &mut outcome,
     )?;
     let mut partial_changed = BTreeSet::new();
@@ -351,6 +345,7 @@ pub(crate) fn run_hook_with_runtime(
         partial_changed.extend(apply_partial_pipeline_to_index(
             config,
             git,
+            &scopes,
             &partial_pipeline_files,
             year,
         )?);
@@ -394,21 +389,20 @@ struct PartialFormattingPlan {
 
 fn partial_formatting_plan(
     config: &Config,
-    repo_root: &Path,
+    scopes: &ToolScopes,
     files: &[PathBuf],
     options: PartialFormattingOptions,
-) -> Result<PartialFormattingPlan> {
-    let scopes = ToolScopes::build(config, repo_root, false)?;
+) -> PartialFormattingPlan {
     let mut handled = BTreeSet::new();
     let mut unhandled = Vec::new();
     for path in files {
-        if partial_file_supported(config, &scopes, path, options) {
+        if partial_file_supported(config, scopes, path, options) {
             handled.insert(path.clone());
         } else {
             unhandled.push(path.clone());
         }
     }
-    Ok(PartialFormattingPlan { handled, unhandled })
+    PartialFormattingPlan { handled, unhandled }
 }
 
 fn partial_file_supported(
@@ -853,89 +847,75 @@ fn collect_candidates(
     Ok(paths::apply_global_excludes(universe, &global_exclude))
 }
 
+/// Include and exclude globsets for one tool.
+type ToolScope = (GlobSet, GlobSet);
+
 /// Per-tool globsets resolved from config, used to decide which files each
-/// tool processes.
+/// tool processes. `None` means the tool is not configured.
 struct ToolScopes {
-    ktfmt: Option<(GlobSet, GlobSet)>,
-    gjf: Option<(GlobSet, GlobSet)>,
-    gradle_dependencies_sorter: Option<(GlobSet, GlobSet)>,
-    rustfmt: Option<(GlobSet, GlobSet)>,
-    whitespace: (GlobSet, GlobSet),
+    ktfmt: Option<ToolScope>,
+    gjf: Option<ToolScope>,
+    gradle_dependencies_sorter: Option<ToolScope>,
+    rustfmt: Option<ToolScope>,
+    whitespace: ToolScope,
     ignore_excludes: bool,
 }
 
 impl ToolScopes {
     fn build(config: &Config, repo_root: &Path, ignore_excludes: bool) -> Result<Self> {
-        let ktfmt = match &config.ktfmt {
-            Some(kt) => {
-                let rp = kt.resolve_paths(repo_root)?;
-                Some(paths::tool_globset(&rp)?)
-            }
-            None => None,
+        let scope = |paths: Result<crate::config::ResolvedPaths>| {
+            paths.and_then(|paths| paths::tool_globset(&paths))
         };
-        let gjf = match &config.gjf {
-            Some(g) => {
-                let rp = g.resolve_paths(repo_root)?;
-                Some(paths::tool_globset(&rp)?)
-            }
-            None => None,
-        };
-        let gradle_dependencies_sorter = match &config.gradle_dependencies_sorter {
-            Some(g) => {
-                let rp = g.resolve_paths(repo_root)?;
-                Some(paths::tool_globset(&rp)?)
-            }
-            None => None,
-        };
-        let rustfmt = match &config.rustfmt {
-            Some(r) => {
-                let rp = r.resolve_paths(repo_root)?;
-                Some(paths::tool_globset(&rp)?)
-            }
-            None => None,
-        };
-        let whitespace = paths::tool_globset(&config.whitespace.resolve_paths(repo_root)?)?;
         Ok(Self {
-            ktfmt,
-            gjf,
-            gradle_dependencies_sorter,
-            rustfmt,
-            whitespace,
+            ktfmt: config
+                .ktfmt
+                .as_ref()
+                .map(|tool| scope(tool.resolve_paths(repo_root)))
+                .transpose()?,
+            gjf: config
+                .gjf
+                .as_ref()
+                .map(|tool| scope(tool.resolve_paths(repo_root)))
+                .transpose()?,
+            gradle_dependencies_sorter: config
+                .gradle_dependencies_sorter
+                .as_ref()
+                .map(|tool| scope(tool.resolve_paths(repo_root)))
+                .transpose()?,
+            rustfmt: config
+                .rustfmt
+                .as_ref()
+                .map(|tool| scope(tool.resolve_paths(repo_root)))
+                .transpose()?,
+            whitespace: scope(config.whitespace.resolve_paths(repo_root))?,
             ignore_excludes,
         })
     }
 
+    fn matches(&self, scope: Option<&ToolScope>, path: &Path) -> bool {
+        scope.is_some_and(|(include, exclude)| {
+            include.is_match(path) && (self.ignore_excludes || !exclude.is_match(path))
+        })
+    }
+
     fn matches_ktfmt(&self, path: &Path) -> bool {
-        match &self.ktfmt {
-            Some((inc, exc)) => inc.is_match(path) && (self.ignore_excludes || !exc.is_match(path)),
-            None => false,
-        }
+        self.matches(self.ktfmt.as_ref(), path)
     }
 
     fn matches_gjf(&self, path: &Path) -> bool {
-        match &self.gjf {
-            Some((inc, exc)) => inc.is_match(path) && (self.ignore_excludes || !exc.is_match(path)),
-            None => false,
-        }
+        self.matches(self.gjf.as_ref(), path)
     }
 
     fn matches_gradle_dependencies_sorter(&self, path: &Path) -> bool {
-        match &self.gradle_dependencies_sorter {
-            Some((inc, exc)) => inc.is_match(path) && (self.ignore_excludes || !exc.is_match(path)),
-            None => false,
-        }
+        self.matches(self.gradle_dependencies_sorter.as_ref(), path)
     }
 
     fn matches_rustfmt(&self, path: &Path) -> bool {
-        match &self.rustfmt {
-            Some((inc, exc)) => inc.is_match(path) && (self.ignore_excludes || !exc.is_match(path)),
-            None => false,
-        }
+        self.matches(self.rustfmt.as_ref(), path)
     }
 
     fn matches_whitespace(&self, path: &Path) -> bool {
-        let (inc, exc) = &self.whitespace;
-        inc.is_match(path) && (self.ignore_excludes || !exc.is_match(path))
+        self.matches(Some(&self.whitespace), path)
     }
 }
 
@@ -948,7 +928,7 @@ fn apply_pipeline(
 ) -> Result<FormatOutcome> {
     let headers = Headers::build(config, repo_root, year)?;
     let ws_opts = crate::whitespace::Options::from(&config.whitespace);
-    let scopes = ToolScopes::build(config, repo_root, options.ignore_excludes)?;
+    let scopes = options.scopes;
     let mut report = PipelineReport::default();
 
     for rel in files {
@@ -1010,12 +990,12 @@ fn apply_pipeline(
 fn apply_partial_pipeline_to_index(
     config: &Config,
     git: &dyn GitContext,
+    scopes: &ToolScopes,
     files: &[PathBuf],
     year: u32,
 ) -> Result<BTreeSet<PathBuf>> {
     let headers = Headers::build(config, git.root(), year)?;
     let ws_opts = crate::whitespace::Options::from(&config.whitespace);
-    let scopes = ToolScopes::build(config, git.root(), false)?;
     let mut changed = BTreeSet::new();
 
     for rel in files {
@@ -1082,7 +1062,7 @@ fn apply_jvm_formatters(
     options: FormatOptions,
     outcome: &mut FormatOutcome,
 ) -> Result<()> {
-    let scopes = ToolScopes::build(config, repo_root, options.ignore_excludes)?;
+    let scopes = options.scopes;
     let kt_files: Vec<PathBuf> = files
         .iter()
         .filter(|p| scopes.matches_ktfmt(p))
@@ -1141,10 +1121,9 @@ fn apply_gradle_dependencies_sorter(
     let Some(sorter) = &config.gradle_dependencies_sorter else {
         return Ok(());
     };
-    let scopes = ToolScopes::build(config, repo_root, options.ignore_excludes)?;
     let gradle_files: Vec<PathBuf> = files
         .iter()
-        .filter(|p| scopes.matches_gradle_dependencies_sorter(p))
+        .filter(|p| options.scopes.matches_gradle_dependencies_sorter(p))
         .cloned()
         .collect();
     if gradle_files.is_empty() {
@@ -1183,10 +1162,9 @@ fn apply_rustfmt(
     if config.rustfmt.is_none() {
         return Ok(());
     }
-    let scopes = ToolScopes::build(config, repo_root, options.ignore_excludes)?;
     let rust_files: Vec<PathBuf> = files
         .iter()
-        .filter(|p| scopes.matches_rustfmt(p))
+        .filter(|p| options.scopes.matches_rustfmt(p))
         .cloned()
         .collect();
     if rust_files.is_empty() {
@@ -1271,22 +1249,21 @@ fn formatter_failure(tool: &str, output: std::process::Output) -> anyhow::Error 
 
 fn partial_formatter_targets(
     config: &Config,
-    repo_root: &Path,
+    scopes: &ToolScopes,
     files: &[PathBuf],
     options: PartialFormattingOptions,
-) -> Result<Vec<(PartialFormatter, Vec<PathBuf>)>> {
-    let scopes = ToolScopes::build(config, repo_root, false)?;
-    Ok(options
+) -> Vec<(PartialFormatter, Vec<PathBuf>)> {
+    options
         .enabled_formatters()
         .filter_map(|formatter| {
             let matching_files: Vec<PathBuf> = files
                 .iter()
-                .filter(|path| formatter.matches(config, &scopes, path))
+                .filter(|path| formatter.matches(config, scopes, path))
                 .cloned()
                 .collect();
             (!matching_files.is_empty()).then_some((formatter, matching_files))
         })
-        .collect())
+        .collect()
 }
 
 fn apply_partial_formatter_to_index(
@@ -2701,14 +2678,13 @@ diff --git a/Foo.java b/Foo.java\n\
         .unwrap();
         let targets = partial_formatter_targets(
             &cfg,
-            root,
+            &ToolScopes::build(&cfg, root, false).unwrap(),
             &[PathBuf::from("src/Foo.kt")],
             PartialFormattingOptions {
                 ktfmt: true,
                 gjf: false,
             },
-        )
-        .unwrap();
+        );
 
         assert_eq!(
             targets,
