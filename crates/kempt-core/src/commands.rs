@@ -1143,16 +1143,46 @@ fn apply_rustfmt(
     }
 
     if options.check {
-        for rel in rust_files {
-            let output = cargo_fmt(repo_root, options.check, std::slice::from_ref(&rel))?;
+        // `cargo fmt` checks the whole package along with the given files, so
+        // `-l` lists every unformatted file and only selected ones are reported.
+        let selected: BTreeSet<&PathBuf> = rust_files.iter().collect();
+        let canonical_root = repo_root
+            .canonicalize()
+            .with_context(|| format!("canonicalize {}", repo_root.display()))?;
+        let fixed_args = cargo_fmt_args(true);
+        for chunk in command_args::path_chunks(&fixed_args, &rust_files) {
+            let output = cargo_fmt(repo_root, true, chunk)?;
             options.capture.record("cargo fmt", &output, false, false);
-            if !output.status.success() {
+            if output.status.success() {
+                continue;
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let listed: Vec<&Path> = stdout
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(Path::new)
+                .collect();
+            if listed.is_empty() && stderr.trim().is_empty() {
+                return Err(formatter_failure("cargo fmt", output));
+            }
+            for path in listed {
+                // rustfmt prints absolute paths, possibly through symlinks.
+                let rel = path
+                    .strip_prefix(repo_root)
+                    .or_else(|_| path.strip_prefix(&canonical_root))
+                    .map(Path::to_path_buf);
+                if let Ok(rel) = rel {
+                    if selected.contains(&rel) {
+                        outcome.check_failed = true;
+                        outcome.changed.insert(rel);
+                    }
+                }
+            }
+            if !stderr.trim().is_empty() {
                 outcome.check_failed = true;
-                outcome.changed.insert(rel);
-                formatters::append_line(
-                    &mut outcome.parse_errors,
-                    String::from_utf8_lossy(&output.stderr).trim(),
-                );
+                formatters::append_line(&mut outcome.parse_errors, stderr.trim());
             }
         }
     } else {
@@ -1184,13 +1214,14 @@ fn cargo_fmt(repo_root: &Path, check: bool, files: &[PathBuf]) -> Result<std::pr
         .context("spawn cargo fmt failed")
 }
 
+/// Arguments before the file list. In check mode, rustfmt's `-l` prints the
+/// path of each file that needs formatting.
 fn cargo_fmt_args(check: bool) -> Vec<OsString> {
-    let mut args = vec![OsString::from("fmt")];
     if check {
-        args.push(OsString::from("--check"));
+        ["fmt", "--check", "--", "-l"].map(OsString::from).to_vec()
+    } else {
+        ["fmt", "--"].map(OsString::from).to_vec()
     }
-    args.push(OsString::from("--"));
-    args
 }
 
 fn formatter_failure(tool: &str, output: std::process::Output) -> anyhow::Error {
@@ -2210,6 +2241,55 @@ diff --git a/Foo.java b/Foo.java\n\
 
         let body = std::fs::read_to_string(root.join("src/lib.rs")).unwrap();
         assert_eq!(body, "pub fn answer()->i32{1}\n");
+    }
+
+    #[test]
+    fn rustfmt_check_reports_only_selected_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "Cargo.toml",
+            "[package]\nname = \"kempt-rust-scope-test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(root, "src/lib.rs", "mod clean;\nmod dirty;\n");
+        write(root, "src/clean.rs", "pub fn clean() {}\n");
+        write(root, "src/dirty.rs", "pub fn dirty()->i32{1}\n");
+        let cfg = config_rustfmt_only();
+        let git = FakeGit::new(root);
+        let cache = Cache::new(root.join(".cache"));
+        let dl = FakeDownloader::new(b"".to_vec());
+        let explicit = |files: &[&str]| Scope::Explicit {
+            files: files.iter().map(PathBuf::from).collect(),
+            force: false,
+        };
+
+        // An unformatted module outside the selection does not fail the check.
+        let out = run_format(
+            &cfg,
+            &git,
+            &cache,
+            &dl,
+            explicit(&["src/clean.rs"]),
+            true,
+            2026,
+        )
+        .unwrap();
+        assert!(out.changed.is_empty());
+        assert!(!out.check_failed);
+
+        let out = run_format(
+            &cfg,
+            &git,
+            &cache,
+            &dl,
+            explicit(&["src/clean.rs", "src/dirty.rs"]),
+            true,
+            2026,
+        )
+        .unwrap();
+        assert_eq!(out.changed, BTreeSet::from([PathBuf::from("src/dirty.rs")]));
+        assert!(out.check_failed);
     }
 
     #[test]
