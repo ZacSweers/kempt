@@ -1,7 +1,8 @@
 // Copyright (C) 2026 Zac Sweers
 // SPDX-License-Identifier: Apache-2.0
+use crate::commands::{CheckContext, FormatOutcome};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(ValueEnum, Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Discovery {
@@ -169,31 +170,6 @@ struct InstallHookArgs {
     /// Overwrite an existing pre-commit hook.
     #[arg(long)]
     pub force: bool,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn force_requires_an_explicit_target() {
-        assert!(Cli::try_parse_from(["kempt", "format", "--force"]).is_err());
-        assert!(Cli::try_parse_from(["kempt", "check", "--force"]).is_err());
-        assert!(Cli::try_parse_from(["kempt", "format", "--force", "src"]).is_ok());
-        assert!(Cli::try_parse_from(["kempt", "check", "--force", "src"]).is_ok());
-    }
-
-    #[test]
-    fn base_requires_touched_scope() {
-        assert!(Cli::try_parse_from(["kempt", "format", "--base", "origin/main"]).is_err());
-        assert!(Cli::try_parse_from(["kempt", "check", "--base", "origin/main"]).is_err());
-        assert!(
-            Cli::try_parse_from(["kempt", "format", "--touched", "--base", "origin/main"]).is_ok()
-        );
-        assert!(
-            Cli::try_parse_from(["kempt", "check", "--touched", "--base", "origin/main"]).is_ok()
-        );
-    }
 }
 
 /// Result of parsing CLI arguments, including the executable name.
@@ -562,7 +538,7 @@ fn render_check(
     if !report.parse_errors.is_empty() {
         writeln!(stderr, "{}", report.parse_errors)?;
     }
-    let summary = crate::operations::render_check_summary(report, context);
+    let summary = render_check_summary(report, context);
     if !summary.is_empty() {
         writeln!(stderr)?;
         for line in summary {
@@ -587,14 +563,325 @@ fn human_bytes(n: u64) -> String {
     }
 }
 
+impl CheckContext {
+    fn fix_command(&self) -> String {
+        match self {
+            Self::All => "kempt format --all".to_string(),
+            Self::Staged | Self::Hook => "kempt format --staged".to_string(),
+            Self::Touched { base: Some(base) } => {
+                format!("kempt format --touched --base {}", shell_escape_arg(base))
+            }
+            Self::Touched { base: None } => "kempt format --touched".to_string(),
+            Self::Walk => "kempt format --discovery=walk".to_string(),
+            Self::Explicit => "kempt format".to_string(),
+        }
+    }
+
+    fn allows_per_file_suggestion(&self) -> bool {
+        // The hook's trailer is already multi-line and re-stages anyway;
+        // per-file is awkward there. When the user already passed explicit
+        // paths, they've got the file list.
+        !matches!(self, Self::Hook | Self::Explicit)
+    }
+}
+
+/// Threshold above which the per-file copy/paste line is suppressed.
+/// Past this, "kempt format --all" is more practical anyway.
+const MAX_PER_FILE_SUGGESTION: usize = 30;
+
+fn shell_escape(p: &Path) -> String {
+    let s = p.display().to_string();
+    shell_escape_arg(&s)
+}
+
+fn shell_escape_arg(s: &str) -> String {
+    let needs_quote = s.is_empty()
+        || s.chars()
+            .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | '$' | '`' | '*' | '?'));
+    if !needs_quote {
+        return s.to_string();
+    }
+    // Single-quote, escape any embedded single quotes.
+    let escaped = s.replace('\'', "'\\''");
+    format!("'{escaped}'")
+}
+
+/// Build the actionable summary lines for a check-mode outcome. Returns
+/// nothing when the outcome is clean (no changes, no parse errors).
+fn render_check_summary(outcome: &FormatOutcome, ctx: CheckContext) -> Vec<String> {
+    let mut lines = Vec::new();
+    let n_changed = outcome.changed.len();
+    let has_errors = outcome.has_parse_errors();
+    if n_changed == 0 && !has_errors {
+        return lines;
+    }
+    let cmd = ctx.fix_command();
+    let (n_word, verb) = if n_changed == 1 {
+        ("file", "needs")
+    } else {
+        ("files", "need")
+    };
+
+    if has_errors && n_changed > 0 {
+        lines.push(format!(
+            "kempt: {n_changed} {n_word} {verb} formatting; some have syntax errors."
+        ));
+        lines.push("  - Fix the syntax errors above".to_string());
+        lines.push(format!("  - Run `{cmd}` to format the rest"));
+    } else if has_errors {
+        lines.push("kempt: syntax errors prevent formatting (see above).".to_string());
+    } else if matches!(&ctx, CheckContext::Hook) {
+        lines.push(format!(
+            "kempt: {n_changed} staged {n_word} {verb} formatting."
+        ));
+        lines.push(format!(
+            "Run `{cmd}` to format and re-stage, then commit again."
+        ));
+        lines.push("Or commit with `--no-verify` to bypass.".to_string());
+    } else if matches!(&ctx, CheckContext::Explicit) {
+        // The user already typed the file list; tell them to swap `check`
+        // for `format`.
+        lines.push(format!(
+            "kempt: {n_changed} {n_word} {verb} formatting. Re-run with `format` instead of `check` to apply."
+        ));
+    } else {
+        lines.push(format!(
+            "kempt: {n_changed} {n_word} {verb} formatting. Run `{cmd}` to apply."
+        ));
+        if ctx.allows_per_file_suggestion() && n_changed <= MAX_PER_FILE_SUGGESTION {
+            let escaped: Vec<String> = outcome.changed.iter().map(|p| shell_escape(p)).collect();
+            lines.push("Or to format just these files:".to_string());
+            lines.push(format!("  kempt format {}", escaped.join(" ")));
+        }
+    }
+    lines
+}
+
 #[cfg(test)]
-mod rendering_tests {
+mod tests {
+    use super::*;
+
+    #[test]
+    fn force_requires_an_explicit_target() {
+        assert!(Cli::try_parse_from(["kempt", "format", "--force"]).is_err());
+        assert!(Cli::try_parse_from(["kempt", "check", "--force"]).is_err());
+        assert!(Cli::try_parse_from(["kempt", "format", "--force", "src"]).is_ok());
+        assert!(Cli::try_parse_from(["kempt", "check", "--force", "src"]).is_ok());
+    }
+
+    #[test]
+    fn base_requires_touched_scope() {
+        assert!(Cli::try_parse_from(["kempt", "format", "--base", "origin/main"]).is_err());
+        assert!(Cli::try_parse_from(["kempt", "check", "--base", "origin/main"]).is_err());
+        assert!(
+            Cli::try_parse_from(["kempt", "format", "--touched", "--base", "origin/main"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["kempt", "check", "--touched", "--base", "origin/main"]).is_ok()
+        );
+    }
+
     #[test]
     fn human_bytes_scales_units() {
-        assert_eq!(super::human_bytes(0), "0 B");
-        assert_eq!(super::human_bytes(512), "512 B");
-        assert_eq!(super::human_bytes(2048), "2.0 KiB");
-        assert_eq!(super::human_bytes(5 * 1024 * 1024), "5.0 MiB");
-        assert_eq!(super::human_bytes(3u64 * 1024 * 1024 * 1024), "3.0 GiB");
+        assert_eq!(human_bytes(0), "0 B");
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(2048), "2.0 KiB");
+        assert_eq!(human_bytes(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(human_bytes(3u64 * 1024 * 1024 * 1024), "3.0 GiB");
+    }
+
+    // --- check summary ---
+
+    fn outcome_with(changed: &[&str], parse_errors: &str) -> FormatOutcome {
+        let mut o = FormatOutcome::default();
+        for p in changed {
+            o.changed.insert(PathBuf::from(p));
+        }
+        o.parse_errors = parse_errors.to_string();
+        o
+    }
+
+    #[test]
+    fn check_summary_clean_outcome_returns_no_lines() {
+        let out = FormatOutcome::default();
+        let summary = render_check_summary(&out, CheckContext::All);
+        assert!(summary.is_empty());
+    }
+
+    #[test]
+    fn check_summary_files_only_suggests_kempt_format_all() {
+        let out = outcome_with(&["a.kt", "b.kt"], "");
+        let summary = render_check_summary(&out, CheckContext::All);
+        assert!(
+            summary[0].contains("2 files need formatting. Run `kempt format --all` to apply."),
+            "got: {}",
+            summary[0]
+        );
+    }
+
+    #[test]
+    fn check_summary_singular_pluralizes_correctly() {
+        let out = outcome_with(&["only.kt"], "");
+        let summary = render_check_summary(&out, CheckContext::All);
+        assert!(summary[0].contains("1 file needs formatting"));
+    }
+
+    #[test]
+    fn check_summary_staged_scope_suggests_staged_command() {
+        let out = outcome_with(&["a.kt"], "");
+        let summary = render_check_summary(&out, CheckContext::Staged);
+        assert!(summary[0].contains("kempt format --staged"));
+    }
+
+    #[test]
+    fn check_summary_touched_scope_preserves_explicit_base() {
+        let out = outcome_with(&["a.kt"], "");
+        let summary = render_check_summary(
+            &out,
+            CheckContext::Touched {
+                base: Some("upstream/main".to_string()),
+            },
+        );
+        assert!(summary[0].contains("kempt format --touched --base upstream/main"));
+    }
+
+    #[test]
+    fn check_summary_touched_scope_shell_escapes_explicit_base() {
+        let out = outcome_with(&["a.kt"], "");
+        let summary = render_check_summary(
+            &out,
+            CheckContext::Touched {
+                base: Some("refs/heads/topic$branch".to_string()),
+            },
+        );
+        assert!(summary[0].contains("kempt format --touched --base 'refs/heads/topic$branch'"));
+    }
+
+    #[test]
+    fn check_summary_walk_scope_suggests_walk_command() {
+        let out = outcome_with(&["a.kt"], "");
+        let summary = render_check_summary(&out, CheckContext::Walk);
+        assert!(summary[0].contains("kempt format --discovery=walk"));
+    }
+
+    #[test]
+    fn check_summary_hook_context_uses_multi_line_guidance() {
+        let out = outcome_with(&["a.kt"], "");
+        let summary = render_check_summary(&out, CheckContext::Hook);
+        assert!(summary.iter().any(|l| l.contains("staged file")));
+        assert!(summary.iter().any(|l| l.contains("kempt format --staged")));
+        assert!(summary.iter().any(|l| l.contains("--no-verify")));
+    }
+
+    #[test]
+    fn check_summary_parse_errors_only_describes_them() {
+        let out = outcome_with(&[], "Bad.kt:3:11: error: Expecting ')'");
+        let summary = render_check_summary(&out, CheckContext::All);
+        assert_eq!(
+            summary,
+            vec!["kempt: syntax errors prevent formatting (see above).".to_string()]
+        );
+    }
+
+    #[test]
+    fn check_summary_mixed_failures_lists_both_steps() {
+        let out = outcome_with(&["a.kt", "b.kt"], "Bad.kt:3:11: error: bad");
+        let summary = render_check_summary(&out, CheckContext::All);
+        assert!(summary[0].contains("2 files need formatting"));
+        assert!(summary[0].contains("syntax errors"));
+        assert!(summary.iter().any(|l| l.contains("Fix the syntax errors")));
+        assert!(summary.iter().any(|l| l.contains("kempt format")));
+    }
+
+    #[test]
+    fn check_summary_includes_per_file_command_when_under_threshold() {
+        let out = outcome_with(&["src/Foo.kt", "src/Bar.kt"], "");
+        let summary = render_check_summary(&out, CheckContext::All);
+        // Path list is included as a copy/pasteable command.
+        let joined = summary.join("\n");
+        assert!(
+            joined.contains("kempt format src/Bar.kt src/Foo.kt"),
+            "expected per-file command, got:\n{joined}"
+        );
+        assert!(joined.contains("Or to format just these files:"));
+    }
+
+    #[test]
+    fn check_summary_omits_per_file_command_above_threshold() {
+        let many: Vec<String> = (0..MAX_PER_FILE_SUGGESTION + 1)
+            .map(|i| format!("file_{i}.kt"))
+            .collect();
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        let out = outcome_with(&refs, "");
+        let summary = render_check_summary(&out, CheckContext::All);
+        let joined = summary.join("\n");
+        assert!(
+            !joined.contains("Or to format just these files"),
+            "should suppress per-file command above threshold, got:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn check_summary_hook_context_skips_per_file_suggestion() {
+        let out = outcome_with(&["a.kt", "b.kt"], "");
+        let summary = render_check_summary(&out, CheckContext::Hook);
+        let joined = summary.join("\n");
+        assert!(!joined.contains("Or to format just these files"));
+    }
+
+    #[test]
+    fn check_summary_explicit_context_tells_user_to_swap_check_for_format() {
+        let out = outcome_with(&["a.kt", "b.kt"], "");
+        let summary = render_check_summary(&out, CheckContext::Explicit);
+        let joined = summary.join("\n");
+        assert!(joined.contains("Re-run with `format` instead of `check`"));
+        assert!(
+            !joined.contains("Or to format just these files"),
+            "explicit context shouldn't list files back: {joined}"
+        );
+    }
+
+    #[test]
+    fn check_summary_quotes_paths_with_spaces() {
+        let out = outcome_with(&["src/has space.kt", "src/Plain.kt"], "");
+        let summary = render_check_summary(&out, CheckContext::All);
+        let joined = summary.join("\n");
+        assert!(joined.contains("'src/has space.kt'"));
+        assert!(joined.contains(" src/Plain.kt"));
+    }
+
+    #[test]
+    fn check_summary_does_not_print_paths_in_main_summary_line() {
+        // The first line is the "N files need formatting" summary; that
+        // line shouldn't include path text. A dedicated subsequent line
+        // does, but only when allowed.
+        let out = outcome_with(&["a/very/long/path/Foo.kt"], "");
+        let summary = render_check_summary(&out, CheckContext::All);
+        assert!(!summary[0].contains("Foo.kt"));
+    }
+
+    // --- shell_escape ---
+
+    #[test]
+    fn shell_escape_leaves_simple_paths_alone() {
+        assert_eq!(shell_escape(Path::new("src/Foo.kt")), "src/Foo.kt");
+        assert_eq!(shell_escape(Path::new("a/b/c/Bar.java")), "a/b/c/Bar.java");
+    }
+
+    #[test]
+    fn shell_escape_quotes_paths_with_spaces() {
+        assert_eq!(shell_escape(Path::new("with space.kt")), "'with space.kt'");
+    }
+
+    #[test]
+    fn shell_escape_escapes_embedded_single_quotes() {
+        // POSIX-safe: end the quote, escape the apostrophe, restart the quote.
+        assert_eq!(shell_escape(Path::new("ain't.kt")), r#"'ain'\''t.kt'"#);
+    }
+
+    #[test]
+    fn shell_escape_quotes_glob_metachars() {
+        assert_eq!(shell_escape(Path::new("foo*.kt")), "'foo*.kt'");
+        assert_eq!(shell_escape(Path::new("foo?.kt")), "'foo?.kt'");
     }
 }
