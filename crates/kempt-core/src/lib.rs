@@ -41,6 +41,8 @@ mod pipeline;
 #[cfg(feature = "commands")]
 mod process_output;
 #[cfg(feature = "commands")]
+mod rustfmt;
+#[cfg(feature = "commands")]
 mod upgrade;
 #[cfg(feature = "commands")]
 mod whitespace;

@@ -2,12 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Git wrapper. Trait-based so paths/hook logic can be tested without a repo.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Operations kempt needs from git. Paths returned are always relative to the
 /// repo root.
@@ -19,7 +19,8 @@ pub trait GitContext {
     fn unstaged_modified_files(&self) -> Result<Vec<PathBuf>>;
     /// Stage paths, including tracked files hidden by ignore rules.
     fn add(&self, paths: &[PathBuf]) -> Result<()>;
-    fn staged_diff(&self, _path: &Path, _context: u32) -> Result<String> {
+    /// Staged diff of `path` with no context lines.
+    fn staged_diff(&self, _path: &Path) -> Result<String> {
         Err(anyhow!("staged diff is not supported by this git context"))
     }
     fn read_staged_file(&self, _path: &Path) -> Result<Vec<u8>> {
@@ -67,17 +68,31 @@ impl RealGit {
         self
     }
 
-    fn run(&self, args: &[&str]) -> Result<Vec<PathBuf>> {
-        let out = Command::new("git")
-            .args(args)
-            .current_dir(&self.root)
+    /// A git command that runs in the repo root.
+    fn git(&self) -> Command {
+        let mut command = Command::new("git");
+        command.current_dir(&self.root);
+        command
+    }
+
+    /// Run `command` and return its stdout. `label` names the operation in
+    /// errors, like `git add failed: <stderr>`.
+    fn stdout(&self, command: &mut Command, label: &str) -> Result<Vec<u8>> {
+        let out = command
             .output()
-            .with_context(|| format!("git {} failed to spawn", args.join(" ")))?;
+            .with_context(|| format!("{label} failed to spawn"))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow!("git {} failed: {}", args.join(" "), stderr.trim()));
+            bail!("{label} failed: {}", stderr.trim());
         }
-        Ok(String::from_utf8(out.stdout)
+        Ok(out.stdout)
+    }
+
+    /// Run git with `args` and parse stdout as one path per line.
+    fn paths(&self, args: &[&str]) -> Result<Vec<PathBuf>> {
+        let label = format!("git {}", args.join(" "));
+        let stdout = self.stdout(self.git().args(args), &label)?;
+        Ok(String::from_utf8(stdout)
             .context("git output not utf8")?
             .lines()
             .filter(|l| !l.is_empty())
@@ -85,30 +100,32 @@ impl RealGit {
             .collect())
     }
 
-    fn symbolic_ref_target(&self, reference: &str) -> Result<Option<String>> {
-        let out = Command::new("git")
-            .args(["symbolic-ref", "--quiet", "--short", reference])
-            .current_dir(&self.root)
+    /// Run git with `args` and return trimmed stdout, or `None` on a non-zero exit.
+    fn optional_line(&self, args: &[&str]) -> Result<Option<String>> {
+        let out = self
+            .git()
+            .args(args)
             .output()
-            .with_context(|| format!("git symbolic-ref {reference} failed to spawn"))?;
+            .with_context(|| format!("git {} failed to spawn", args.join(" ")))?;
         if !out.status.success() {
             return Ok(None);
         }
         Ok(Some(
             String::from_utf8(out.stdout)
-                .context("git symbolic-ref output not utf8")?
+                .context("git output not utf8")?
                 .trim()
                 .to_string(),
         ))
     }
 
+    fn symbolic_ref_target(&self, reference: &str) -> Result<Option<String>> {
+        self.optional_line(&["symbolic-ref", "--quiet", "--short", reference])
+    }
+
     fn ref_exists(&self, reference: &str) -> Result<bool> {
-        let output = Command::new("git")
-            .args(["rev-parse", "--verify", "--quiet", reference])
-            .current_dir(&self.root)
-            .output()
-            .with_context(|| format!("git rev-parse {reference} failed to spawn"))?;
-        Ok(output.status.success())
+        Ok(self
+            .optional_line(&["rev-parse", "--verify", "--quiet", reference])?
+            .is_some())
     }
 
     fn infer_touched_base(&self) -> Result<String> {
@@ -116,16 +133,10 @@ impl RealGit {
             return Ok(reference);
         }
 
-        let remote_heads = Command::new("git")
-            .args(["for-each-ref", "--format=%(refname)", "refs/remotes/*/HEAD"])
-            .current_dir(&self.root)
-            .output()
-            .context("git for-each-ref failed to spawn")?;
-        if remote_heads.status.success() {
-            for reference in String::from_utf8(remote_heads.stdout)
-                .context("git for-each-ref output not utf8")?
-                .lines()
-            {
+        if let Some(remote_heads) =
+            self.optional_line(&["for-each-ref", "--format=%(refname)", "refs/remotes/*/HEAD"])?
+        {
+            for reference in remote_heads.lines() {
                 if let Some(target) = self.symbolic_ref_target(reference)? {
                     return Ok(target);
                 }
@@ -149,7 +160,34 @@ impl RealGit {
             "could not determine the base branch for --touched; pass --base <ref>"
         ))
     }
+
+    /// Return the index mode and blob id for `path`.
+    fn index_entry(&self, path: &Path) -> Result<(String, String)> {
+        let stdout = self.stdout(
+            self.git().args(["ls-files", "-s", "--"]).arg(path),
+            &format!("git ls-files -s for {}", path.display()),
+        )?;
+        let stdout = String::from_utf8(stdout).context("git ls-files output not utf8")?;
+        let line = stdout
+            .lines()
+            .next()
+            .ok_or_else(|| anyhow!("{} is not in the git index", path.display()))?;
+        let mut parts = line.split_whitespace();
+        let mode = parts
+            .next()
+            .ok_or_else(|| anyhow!("missing index mode for {}", path.display()))?
+            .to_string();
+        let sha = parts
+            .next()
+            .ok_or_else(|| anyhow!("missing index blob for {}", path.display()))?
+            .to_string();
+        Ok((mode, sha))
+    }
 }
+
+/// Flags that keep git's diff output stable for parsing, regardless of
+/// external diff, textconv, and color configuration.
+const PLAIN_DIFF: [&str; 4] = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
 
 impl GitContext for RealGit {
     fn root(&self) -> &Path {
@@ -157,19 +195,17 @@ impl GitContext for RealGit {
     }
 
     fn ls_files(&self) -> Result<Vec<PathBuf>> {
-        self.run(&["ls-files"])
+        self.paths(&["ls-files"])
     }
 
     fn staged_files(&self) -> Result<Vec<PathBuf>> {
-        self.run(&[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--cached",
-            "--name-only",
-            "--diff-filter=ACMR",
-        ])
+        self.paths(
+            &[
+                &PLAIN_DIFF[..],
+                &["--cached", "--name-only", "--diff-filter=ACMR"],
+            ]
+            .concat(),
+        )
     }
 
     fn touched_files(&self, base: Option<&str>) -> Result<Vec<PathBuf>> {
@@ -177,19 +213,12 @@ impl GitContext for RealGit {
             Some(base) => base.to_string(),
             None => self.infer_touched_base()?,
         };
-        let out = Command::new("git")
-            .args([
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--name-only",
-                "--diff-filter=ACMR",
-                "--merge-base",
-            ])
+        let out = self
+            .git()
+            .args(PLAIN_DIFF)
+            .args(["--name-only", "--diff-filter=ACMR", "--merge-base"])
             .arg(&base)
             .arg("--")
-            .current_dir(&self.root)
             .output()
             .with_context(|| format!("git diff from {base} failed to spawn"))?;
         if !out.status.success() {
@@ -206,19 +235,12 @@ impl GitContext for RealGit {
             .filter(|line| !line.is_empty())
             .map(PathBuf::from)
             .collect();
-        files.extend(self.run(&["ls-files", "--others", "--exclude-standard"])?);
+        files.extend(self.paths(&["ls-files", "--others", "--exclude-standard"])?);
         Ok(files.into_iter().collect())
     }
 
     fn unstaged_modified_files(&self) -> Result<Vec<PathBuf>> {
-        self.run(&[
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--name-only",
-            "--diff-filter=ACMR",
-        ])
+        self.paths(&[&PLAIN_DIFF[..], &["--name-only", "--diff-filter=ACMR"]].concat())
     }
 
     fn add(&self, paths: &[PathBuf]) -> Result<()> {
@@ -228,108 +250,77 @@ impl GitContext for RealGit {
         let pathspec_file = write_pathspec_file(paths)?;
         let mut pathspec_arg = OsString::from("--pathspec-from-file=");
         pathspec_arg.push(pathspec_file.path());
-        let out = Command::new("git")
-            .arg("--literal-pathspecs")
-            .arg("add")
-            .arg("--force")
-            .arg(pathspec_arg)
-            .arg("--pathspec-file-nul")
-            .current_dir(&self.root)
-            .output()
-            .context("git add failed to spawn")?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow!("git add failed: {}", stderr.trim()));
-        }
+        self.stdout(
+            self.git()
+                .args(["--literal-pathspecs", "add", "--force"])
+                .arg(pathspec_arg)
+                .arg("--pathspec-file-nul"),
+            "git add",
+        )?;
         Ok(())
     }
 
-    fn staged_diff(&self, path: &Path, context: u32) -> Result<String> {
-        let unified = format!("-U{context}");
-        let out = Command::new("git")
-            .args([
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--cached",
-                &unified,
-                "--",
-            ])
-            .arg(path)
-            .current_dir(&self.root)
-            .output()
-            .with_context(|| format!("git diff --cached failed to spawn for {}", path.display()))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow!(
-                "git diff --cached failed for {}: {}",
-                path.display(),
-                stderr.trim()
-            ));
-        }
-        String::from_utf8(out.stdout).context("git diff output not utf8")
+    fn staged_diff(&self, path: &Path) -> Result<String> {
+        let stdout = self.stdout(
+            self.git()
+                .args(PLAIN_DIFF)
+                .args(["--cached", "-U0", "--"])
+                .arg(path),
+            &format!("git diff --cached for {}", path.display()),
+        )?;
+        String::from_utf8(stdout).context("git diff output not utf8")
     }
 
     fn read_staged_file(&self, path: &Path) -> Result<Vec<u8>> {
         let (_mode, sha) = self.index_entry(path)?;
-        let out = Command::new("git")
-            .args(["cat-file", "-p", &sha])
-            .current_dir(&self.root)
-            .output()
-            .with_context(|| format!("git cat-file failed to spawn for {}", path.display()))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow!(
-                "git cat-file failed for {}: {}",
-                path.display(),
-                stderr.trim()
-            ));
-        }
-        Ok(out.stdout)
+        self.stdout(
+            self.git().args(["cat-file", "-p", &sha]),
+            &format!("git cat-file for {}", path.display()),
+        )
     }
 
     fn update_staged_file(&self, path: &Path, contents: &[u8]) -> Result<()> {
         let (mode, _old_sha) = self.index_entry(path)?;
-        let mut tmp = tempfile::Builder::new()
-            .prefix("kempt-index-")
-            .tempfile()
-            .context("create staged-file tempfile")?;
-        std::io::Write::write_all(&mut tmp, contents)
-            .with_context(|| format!("write staged tempfile for {}", path.display()))?;
-        std::io::Write::flush(&mut tmp)
-            .with_context(|| format!("flush staged tempfile for {}", path.display()))?;
 
+        // `--path` applies the path's attributes, such as line-ending filters.
         let mut path_arg = OsString::from("--path=");
         path_arg.push(path.as_os_str());
-        let out = Command::new("git")
-            .arg("hash-object")
-            .arg("-w")
+        let mut child = self
+            .git()
+            .args(["hash-object", "-w", "--stdin"])
             .arg(path_arg)
-            .arg(tmp.path())
-            .current_dir(&self.root)
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .with_context(|| format!("git hash-object failed to spawn for {}", path.display()))?;
+        let write_result = child
+            .stdin
+            .take()
+            .expect("stdin is piped")
+            .write_all(contents)
+            .with_context(|| format!("write staged contents for {}", path.display()));
+        let out = child
+            .wait_with_output()
+            .with_context(|| format!("wait for git hash-object for {}", path.display()))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow!(
+            bail!(
                 "git hash-object failed for {}: {}",
                 path.display(),
                 stderr.trim()
-            ));
+            );
         }
+        write_result?;
         let sha = String::from_utf8(out.stdout)
             .context("git hash-object output not utf8")?
             .trim()
             .to_string();
 
-        let output = Command::new("git")
-            .arg("update-index")
-            .arg("--cacheinfo")
-            .arg(mode)
-            .arg(sha)
+        let output = self
+            .git()
+            .args(["update-index", "--cacheinfo", &mode, &sha])
             .arg(path)
-            .current_dir(&self.root)
             .output()
             .with_context(|| format!("git update-index failed to spawn for {}", path.display()))?;
         self.capture.record("git update-index", &output, true, true);
@@ -355,40 +346,6 @@ fn write_pathspec_file(paths: &[PathBuf]) -> Result<tempfile::NamedTempFile> {
     }
     pathspec_file.flush().context("flush git pathspec file")?;
     Ok(pathspec_file)
-}
-
-impl RealGit {
-    fn index_entry(&self, path: &Path) -> Result<(String, String)> {
-        let out = Command::new("git")
-            .args(["ls-files", "-s", "--"])
-            .arg(path)
-            .current_dir(&self.root)
-            .output()
-            .with_context(|| format!("git ls-files -s failed to spawn for {}", path.display()))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow!(
-                "git ls-files -s failed for {}: {}",
-                path.display(),
-                stderr.trim()
-            ));
-        }
-        let stdout = String::from_utf8(out.stdout).context("git ls-files output not utf8")?;
-        let line = stdout
-            .lines()
-            .next()
-            .ok_or_else(|| anyhow!("{} is not in the git index", path.display()))?;
-        let mut parts = line.split_whitespace();
-        let mode = parts
-            .next()
-            .ok_or_else(|| anyhow!("missing index mode for {}", path.display()))?
-            .to_string();
-        let sha = parts
-            .next()
-            .ok_or_else(|| anyhow!("missing index blob for {}", path.display()))?
-            .to_string();
-        Ok((mode, sha))
-    }
 }
 
 #[cfg(test)]
@@ -594,7 +551,7 @@ mod tests {
             git.touched_files(Some("main")).unwrap(),
             vec![PathBuf::from("staged.txt"), PathBuf::from("unstaged.txt")]
         );
-        let diff = git.staged_diff(Path::new("staged.txt"), 0).unwrap();
+        let diff = git.staged_diff(Path::new("staged.txt")).unwrap();
         assert!(diff.contains("@@ -1 +1 @@"), "got: {diff}");
         assert!(
             !diff.contains('\u{1b}'),

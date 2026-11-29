@@ -8,6 +8,7 @@
 
 - Add a feature-gated Rust library for caching arbitrary tools, executing typed kempt commands, and parsing CLI arguments without spawning kempt.
 - Publish cached artifacts atomically using unique staging directories so concurrent downloads and interrupted downloads cannot leave partial cache entries.
+- Fix Rust formatting so it changes and reports only the selected files. kempt used `cargo fmt`, which also formats the rest of the package, so it could rewrite unselected files, such as unstaged files in the pre-commit hook. One unformatted file also made every checked Rust file fail. kempt now runs `rustfmt` on each selected file.
 
 ## [0.4.0]
 

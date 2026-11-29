@@ -5,39 +5,18 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-const UNIX_ARGUMENT_BUDGET: usize = 100 * 1024;
-const WINDOWS_ARGUMENT_BUDGET: usize = 16 * 1024;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Platform {
-    Unix,
-    Windows,
-}
-
-const fn current_platform() -> Platform {
-    if cfg!(windows) {
-        Platform::Windows
-    } else {
-        Platform::Unix
-    }
-}
-
-const fn argument_budget_for(platform: Platform) -> usize {
-    match platform {
-        Platform::Unix => UNIX_ARGUMENT_BUDGET,
-        Platform::Windows => WINDOWS_ARGUMENT_BUDGET,
-    }
-}
-
-/// Split `paths` into contiguous chunks that fit within the current platform's
-/// conservative command-line budget after accounting for `fixed_args`.
+/// Conservative command-line budget in encoded bytes.
 ///
 /// Windows limits the complete command line to 32,767 UTF-16 code units. Kempt
-/// uses half that limit measured in encoded bytes so executable paths, quoting,
-/// and other fixed invocation details have ample headroom. Unix keeps the
-/// existing 100 KiB budget, well below the usual `ARG_MAX` values.
+/// uses half that limit so executable paths, quoting, and other fixed
+/// invocation details have ample headroom. Unix uses 100 KiB, well below the
+/// usual `ARG_MAX` values.
+const ARGUMENT_BUDGET: usize = if cfg!(windows) { 16 * 1024 } else { 100 * 1024 };
+
+/// Split `paths` into contiguous chunks that fit within [`ARGUMENT_BUDGET`]
+/// after accounting for `fixed_args`.
 pub(crate) fn path_chunks<'a>(fixed_args: &[OsString], paths: &'a [PathBuf]) -> Vec<&'a [PathBuf]> {
-    path_chunks_with_budget(fixed_args, paths, argument_budget_for(current_platform()))
+    path_chunks_with_budget(fixed_args, paths, ARGUMENT_BUDGET)
 }
 
 fn path_chunks_with_budget<'a>(
@@ -76,22 +55,6 @@ mod tests {
 
     fn paths(items: &[&str]) -> Vec<PathBuf> {
         items.iter().map(PathBuf::from).collect()
-    }
-
-    #[test]
-    fn platform_budgets_keep_unix_capacity_and_leave_windows_headroom() {
-        assert_eq!(argument_budget_for(Platform::Unix), 100 * 1024);
-        assert_eq!(argument_budget_for(Platform::Windows), 16 * 1024);
-    }
-
-    #[test]
-    fn current_platform_selects_the_build_target_budget() {
-        let expected = if cfg!(windows) {
-            Platform::Windows
-        } else {
-            Platform::Unix
-        };
-        assert_eq!(current_platform(), expected);
     }
 
     #[test]

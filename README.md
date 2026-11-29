@@ -11,7 +11,7 @@ Supported targets:
 | Kotlin              | `.kt`, `.kts`            | [ktfmt](https://github.com/kotlin/ktfmt)                                           | `[ktfmt]`                      |
 | Java                | `.java`                  | [google-java-format](https://github.com/google/google-java-format)                 | `[gjf]`                        |
 | Gradle dependencies | `.gradle`, `.gradle.kts` | [Gradle Dependencies Sorter](https://github.com/square/gradle-dependencies-sorter) | `[gradle-dependencies-sorter]` |
-| Rust                | `.rs`                    | `cargo fmt`                                                                        | `[rustfmt]`                    |
+| Rust                | `.rs`                    | `rustfmt`                                                                          | `[rustfmt]`                    |
 
 ## Install
 
@@ -44,7 +44,9 @@ A working Git 2.25 or later is required.
 
 A working `java` (JDK 17+) on `PATH` is required to run the Gradle Dependencies
 Sorter and any ktfmt or gjf configuration that does not use `native`.
-A working `cargo fmt` on `PATH` is required when `[rustfmt]` is enabled.
+A working `rustfmt` on `PATH` is required when `[rustfmt]` is enabled. kempt
+formats each selected file with the edition from its `Cargo.toml` and the
+nearest `rustfmt.toml`, like `cargo fmt` does.
 
 ## Quick start
 
@@ -432,7 +434,7 @@ The hook does, in order:
    2. `git stash --keep-index`
    3. Commit with `--no-verify`.
 3. Run the full pipeline (license headers, whitespace, Gradle dependency
-   sorting, ktfmt, gjf, cargo fmt).
+   sorting, ktfmt, gjf, rustfmt).
 4. `git add --force` the formatted files back to the index (--force so tracked files
    inside ignored directories can still be re-staged).
 

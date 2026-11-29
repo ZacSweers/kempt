@@ -143,24 +143,96 @@ pub fn gjf_args(style: GjfStyle, check: bool) -> Vec<OsString> {
     args
 }
 
-/// Spawn the invoker and retain stdout and stderr in its execution context.
-/// Non-zero exits surface filtered stderr in the error. The CLI renderer
-/// forwards stdout and hides successful JVM warning output.
-///
-/// `tool` is the user-facing label ("ktfmt", "gjf") used in error messages.
-pub fn run(tool: &str, invoker: &Invoker, args: Vec<OsString>) -> Result<()> {
+/// How a formatter parses `@argfile` contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgfileSyntax {
+    /// ktfmt treats each line as one argument and requires `@<path>` to be
+    /// its only command-line argument.
+    Lines,
+    /// GJF splits on whitespace, so paths containing whitespace fall back to
+    /// direct, platform-aware batches.
+    Whitespace,
+}
+
+/// Arguments for one formatter process. Holds the argument file, if any,
+/// until the process exits.
+struct Invocation {
+    args: Vec<OsString>,
+    _argfile: Option<tempfile::NamedTempFile>,
+}
+
+/// Plan the processes for `files`. Empty `files` needs no process. Otherwise
+/// one argument file carries everything unless GJF would mis-parse a path.
+fn invocations(
+    syntax: ArgfileSyntax,
+    base_args: &[OsString],
+    files: &[PathBuf],
+) -> Result<Vec<Invocation>> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    if syntax == ArgfileSyntax::Whitespace
+        && files.iter().any(|path| path_requires_direct_args(path))
+    {
+        return Ok(command_args::path_chunks(base_args, files)
+            .into_iter()
+            .map(|chunk| {
+                let mut args = base_args.to_vec();
+                args.extend(chunk.iter().map(|path| path.as_os_str().to_os_string()));
+                Invocation {
+                    args,
+                    _argfile: None,
+                }
+            })
+            .collect());
+    }
+    let (arg, argfile) = write_argfile(base_args, files)?;
+    Ok(vec![Invocation {
+        args: vec![arg],
+        _argfile: Some(argfile),
+    }])
+}
+
+/// Spawn the invoker and retain its output in the execution context.
+/// `current_dir` overrides the context directory.
+fn spawn(
+    tool: &str,
+    invoker: &Invoker,
+    args: &[OsString],
+    display_stdout: bool,
+    current_dir: Option<&std::path::Path>,
+) -> Result<std::process::Output> {
     let mut cmd = build_command(invoker)?;
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let output = cmd
-        .spawn()
-        .with_context(|| format!("spawn {tool} failed"))?
-        .wait_with_output()
-        .with_context(|| format!("wait for {tool}"))?;
-    invoker.record(tool, &output, true);
-    if output.status.success() {
-        return Ok(());
+    if let Some(directory) = current_dir {
+        cmd.current_dir(directory);
     }
-    Err(process_failure(tool, &output))
+    let output = cmd
+        .output()
+        .with_context(|| format!("spawn {tool} failed"))?;
+    invoker.record(tool, &output, display_stdout);
+    Ok(output)
+}
+
+/// Format `files` in place. Non-zero exits surface filtered stderr in the
+/// error. The CLI renderer forwards stdout and hides successful JVM warning
+/// output.
+///
+/// `tool` is the user-facing label ("ktfmt", "gjf") used in error messages.
+pub fn run_files(
+    tool: &str,
+    invoker: &Invoker,
+    syntax: ArgfileSyntax,
+    base_args: Vec<OsString>,
+    files: &[PathBuf],
+) -> Result<()> {
+    for invocation in invocations(syntax, &base_args, files)? {
+        let output = spawn(tool, invoker, &invocation.args, true, None)?;
+        if !output.status.success() {
+            return Err(process_failure(tool, &output));
+        }
+    }
+    Ok(())
 }
 
 fn process_failure(tool: &str, output: &std::process::Output) -> anyhow::Error {
@@ -172,6 +244,18 @@ fn process_failure(tool: &str, output: &std::process::Output) -> anyhow::Error {
     } else {
         anyhow!("{tool} failed (exit {code}):\n{filtered}")
     }
+}
+
+/// Trimmed stdout and noise-filtered stderr, joined by a newline. Used for
+/// tools that report failures on either stream.
+pub(crate) fn output_details(output: &std::process::Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = filter_jvm_noise(&String::from_utf8_lossy(&output.stderr));
+    [stdout.trim(), stderr.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Drop known JVM warning and environment-option announcement lines from
@@ -201,30 +285,7 @@ pub(crate) fn run_output(
     args: &[OsString],
     current_dir: &std::path::Path,
 ) -> Result<std::process::Output> {
-    let mut cmd = build_command(invoker)?;
-    let output = cmd
-        .args(args)
-        .current_dir(current_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .with_context(|| format!("spawn {tool} failed"))?;
-    invoker.record(tool, &output, false);
-    Ok(output)
-}
-
-fn run_batched(
-    tool: &str,
-    invoker: &Invoker,
-    base_args: &[OsString],
-    files: &[PathBuf],
-) -> Result<()> {
-    for chunk in command_args::path_chunks(base_args, files) {
-        let mut args = base_args.to_vec();
-        args.extend(chunk.iter().map(|path| path.as_os_str().to_os_string()));
-        run(tool, invoker, args)?;
-    }
-    Ok(())
+    spawn(tool, invoker, args, false, Some(current_dir))
 }
 
 /// Captured output from a check-mode jar invocation. The caller decides what
@@ -245,79 +306,57 @@ impl CheckRun {
     fn merge(&mut self, other: CheckRun) {
         self.success &= other.success;
         self.paths.extend(other.paths);
-        if !other.stderr.is_empty() {
-            if !self.stderr.is_empty() {
-                self.stderr.push('\n');
-            }
-            self.stderr.push_str(&other.stderr);
-        }
+        append_line(&mut self.stderr, &other.stderr);
     }
 }
 
-/// Check-mode counterpart to [`run`]. Captures stdout and stderr instead of
-/// inheriting, returns the captured content along with exit status. Spawn
-/// failures are still surfaced as `Err`.
-pub fn run_check(tool: &str, invoker: &Invoker, args: Vec<OsString>) -> Result<CheckRun> {
-    let mut cmd = build_command(invoker)?;
-    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let output = cmd
-        .output()
-        .with_context(|| format!("spawn {tool} failed"))?;
-    invoker.record(tool, &output, false);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let paths: Vec<String> = stdout
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .collect();
-    let stderr_filtered = filter_jvm_noise(&String::from_utf8_lossy(&output.stderr));
-    if !output.status.success() && paths.is_empty() && stderr_filtered.is_empty() {
-        return Err(anyhow!(
-            "{tool} failed (exit {})",
-            output.status.code().unwrap_or(-1)
-        ));
+/// Append `text` to `target` on a new line. Empty text is ignored.
+pub(crate) fn append_line(target: &mut String, text: &str) {
+    if text.is_empty() {
+        return;
     }
-    Ok(CheckRun {
-        success: output.status.success(),
-        paths,
-        stderr: stderr_filtered,
-    })
+    if !target.is_empty() {
+        target.push('\n');
+    }
+    target.push_str(text);
 }
 
-fn run_batched_check(
+/// Check-mode counterpart to [`run_files`]. Returns the captured output with
+/// the exit status. Spawn failures and silent non-zero exits are `Err`.
+pub fn check_files(
     tool: &str,
     invoker: &Invoker,
-    base_args: &[OsString],
+    syntax: ArgfileSyntax,
+    base_args: Vec<OsString>,
     files: &[PathBuf],
 ) -> Result<CheckRun> {
     let mut result = CheckRun {
         success: true,
         ..Default::default()
     };
-    for chunk in command_args::path_chunks(base_args, files) {
-        let mut args = base_args.to_vec();
-        args.extend(chunk.iter().map(|path| path.as_os_str().to_os_string()));
-        result.merge(run_check(tool, invoker, args)?);
+    for invocation in invocations(syntax, &base_args, files)? {
+        let output = spawn(tool, invoker, &invocation.args, false, None)?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let paths: Vec<String> = stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect();
+        let stderr = filter_jvm_noise(&String::from_utf8_lossy(&output.stderr));
+        if !output.status.success() && paths.is_empty() && stderr.is_empty() {
+            return Err(anyhow!(
+                "{tool} failed (exit {})",
+                output.status.code().unwrap_or(-1)
+            ));
+        }
+        result.merge(CheckRun {
+            success: output.status.success(),
+            paths,
+            stderr,
+        });
     }
     Ok(result)
-}
-
-/// Run ktfmt once with every option and source path in an argument file.
-/// ktfmt requires `@<path>` to be its only command-line argument.
-pub fn run_ktfmt_argfile(
-    tool: &str,
-    invoker: &Invoker,
-    base_args: Vec<OsString>,
-    files: &[PathBuf],
-) -> Result<()> {
-    if files.is_empty() {
-        return Ok(());
-    }
-    let argfile = write_argfile(&base_args, files)?;
-    let result = run(tool, invoker, vec![argfile.0]);
-    drop(argfile.1);
-    result
 }
 
 /// Run ktfmt with options from an argument file and source content from stdin.
@@ -328,9 +367,9 @@ pub fn run_ktfmt_argfile_stdin(
     args: Vec<OsString>,
     input: &[u8],
 ) -> Result<Vec<u8>> {
-    let argfile = write_argfile(&args, &[])?;
+    let (argfile, _argfile_guard) = write_argfile(&args, &[])?;
     let mut cmd = build_command(invoker)?;
-    cmd.arg(&argfile.0)
+    cmd.arg(&argfile)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -346,75 +385,12 @@ pub fn run_ktfmt_argfile_stdin(
     let output = child
         .wait_with_output()
         .with_context(|| format!("wait for {tool}"))?;
-    drop(argfile.1);
     invoker.record(tool, &output, false);
     if !output.status.success() {
         return Err(process_failure(tool, &output));
     }
     write_result?;
     Ok(output.stdout)
-}
-
-/// Check-mode counterpart to [`run_ktfmt_argfile`].
-pub fn run_ktfmt_argfile_check(
-    tool: &str,
-    invoker: &Invoker,
-    base_args: Vec<OsString>,
-    files: &[PathBuf],
-) -> Result<CheckRun> {
-    if files.is_empty() {
-        return Ok(CheckRun {
-            success: true,
-            ..Default::default()
-        });
-    }
-    let argfile = write_argfile(&base_args, files)?;
-    let result = run_check(tool, invoker, vec![argfile.0]);
-    drop(argfile.1);
-    result
-}
-
-/// Check-mode counterpart to [`run_argfile`].
-pub fn run_argfile_check(
-    tool: &str,
-    invoker: &Invoker,
-    base_args: Vec<OsString>,
-    files: &[PathBuf],
-) -> Result<CheckRun> {
-    if files.is_empty() {
-        return Ok(CheckRun {
-            success: true,
-            ..Default::default()
-        });
-    }
-    if files.iter().any(|path| path_requires_direct_args(path)) {
-        return run_batched_check(tool, invoker, &base_args, files);
-    }
-    let argfile_arg = write_argfile(&base_args, files)?;
-    let result = run_check(tool, invoker, vec![argfile_arg.0]);
-    drop(argfile_arg.1); // keep tempfile alive until run_check returns
-    result
-}
-
-/// Run GJF once with its options and files passed via `@<tempfile>`. GJF
-/// splits argument-file contents on whitespace, so paths that cannot be
-/// represented safely use direct, platform-aware batches instead.
-pub fn run_argfile(
-    tool: &str,
-    invoker: &Invoker,
-    base_args: Vec<OsString>,
-    files: &[PathBuf],
-) -> Result<()> {
-    if files.is_empty() {
-        return Ok(());
-    }
-    if files.iter().any(|path| path_requires_direct_args(path)) {
-        return run_batched(tool, invoker, &base_args, files);
-    }
-    let argfile_arg = write_argfile(&base_args, files)?;
-    let result = run(tool, invoker, vec![argfile_arg.0]);
-    drop(argfile_arg.1);
-    result
 }
 
 fn path_requires_direct_args(path: &std::path::Path) -> bool {
@@ -426,7 +402,8 @@ fn path_requires_direct_args(path: &std::path::Path) -> bool {
 
 /// Write `args` and `files` to a tempfile, one item per line. ktfmt preserves
 /// line boundaries. GJF callers ensure no item contains whitespace because
-/// its parser treats all breaking whitespace as a separator.
+/// its parser treats all breaking whitespace as a separator. Returns the
+/// `@<path>` argument and the tempfile, which must outlive the process.
 fn write_argfile(
     args: &[OsString],
     files: &[PathBuf],
@@ -550,14 +527,15 @@ mod tests {
     }
 
     #[test]
-    fn run_ktfmt_argfile_with_no_files_does_not_spawn() {
+    fn run_ktfmt_files_with_no_files_does_not_spawn() {
         // Pass a jar path that doesn't exist. If the function spawned, we'd
         // get a different error; with empty files it should return Ok(())
         // without touching the JVM.
         let invoker = Invoker::Jar(PathBuf::from("/definitely/not/a/jar.jar"));
-        let result = run_ktfmt_argfile(
+        let result = run_files(
             "ktfmt",
             &invoker,
+            ArgfileSyntax::Lines,
             vec![OsString::from("--google-style")],
             &[],
         );
@@ -622,16 +600,28 @@ mod tests {
     }
 
     #[test]
-    fn run_argfile_with_no_files_does_not_spawn() {
+    fn run_gjf_files_with_no_files_does_not_spawn() {
         let invoker = Invoker::Jar(PathBuf::from("/definitely/not/a/jar.jar"));
-        let result = run_argfile("gjf", &invoker, vec![OsString::from("--replace")], &[]);
+        let result = run_files(
+            "gjf",
+            &invoker,
+            ArgfileSyntax::Whitespace,
+            vec![OsString::from("--replace")],
+            &[],
+        );
         assert!(result.is_ok());
     }
 
     #[test]
     fn run_native_with_no_files_does_not_spawn() {
         let invoker = Invoker::Native(PathBuf::from("/definitely/not/a/binary"));
-        let result = run_argfile("gjf", &invoker, vec![OsString::from("--replace")], &[]);
+        let result = run_files(
+            "gjf",
+            &invoker,
+            ArgfileSyntax::Whitespace,
+            vec![OsString::from("--replace")],
+            &[],
+        );
         assert!(result.is_ok());
     }
 
@@ -659,9 +649,10 @@ mod tests {
         permissions.set_mode(0o755);
         std::fs::set_permissions(&formatter, permissions).unwrap();
 
-        run_argfile(
+        run_files(
             "gjf",
             &Invoker::Native(formatter),
+            ArgfileSyntax::Whitespace,
             vec![OsString::from("--replace")],
             std::slice::from_ref(&source),
         )

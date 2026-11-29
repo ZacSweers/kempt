@@ -162,7 +162,7 @@ pub fn resolve(version: &str, platform: Platform, runtime: RuntimeKind) -> Resul
     let (asset_name, cache_name, native) = match runtime {
         RuntimeKind::Jar => (
             format!("ktfmt-{version}-with-dependencies.jar"),
-            format!("ktfmt-{version}.jar"),
+            jar_cache_name(version),
             None,
         ),
         RuntimeKind::Native => {
@@ -177,7 +177,7 @@ pub fn resolve(version: &str, platform: Platform, runtime: RuntimeKind) -> Resul
                 })?;
             (
                 format!("ktfmt-{}-{version}.{}", layout.asset, layout.archive_ext),
-                format!("ktfmt-{version}-{}{}", layout.asset, layout.exe_suffix),
+                native_cache_name(version, &layout),
                 Some(layout),
             )
         }
@@ -235,14 +235,17 @@ pub(crate) fn native_layout_for(os: &str, arch: &str) -> Option<NativeLayout> {
 
 /// Native release assets started with ktfmt 0.65.
 pub(crate) fn native_supported_for_version(version: &str) -> bool {
-    let mut parts = version.split('.');
-    match (
-        parts.next().and_then(|part| part.parse::<u32>().ok()),
-        parts.next().and_then(|part| part.parse::<u32>().ok()),
-    ) {
-        (Some(major), Some(minor)) => (major, minor) >= (0, 65),
-        _ => false,
-    }
+    super::major_minor(version).is_some_and(|version| version >= (0, 65))
+}
+
+/// Flat cache filename of the standalone JAR, shared with CLI pruning.
+pub(crate) fn jar_cache_name(version: &str) -> String {
+    format!("ktfmt-{version}.jar")
+}
+
+/// Flat cache filename of the native executable, shared with CLI pruning.
+pub(crate) fn native_cache_name(version: &str, layout: &NativeLayout) -> String {
+    format!("ktfmt-{version}-{}{}", layout.asset, layout.exe_suffix)
 }
 
 /// CLI policy accepts an unpinned release, while sharing coordination, receipts,
@@ -531,20 +534,21 @@ fn file_checksum(path: &Path) -> Result<Option<String>> {
     Ok(Some(format!("{:x}", hash.finalize())))
 }
 
-fn is_regular(path: &Path) -> Result<bool> {
+/// The file type of `path` without following links, or `None` if it is missing.
+fn file_type(path: &Path) -> Result<Option<fs::FileType>> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(metadata.file_type().is_file()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(metadata) => Ok(Some(metadata.file_type())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("stat {}", path.display())),
     }
 }
 
+fn is_regular(path: &Path) -> Result<bool> {
+    Ok(file_type(path)?.is_some_and(|kind| kind.is_file()))
+}
+
 fn is_directory(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(metadata.file_type().is_dir()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error).with_context(|| format!("stat {}", path.display())),
-    }
+    Ok(file_type(path)?.is_some_and(|kind| kind.is_dir()))
 }
 
 /// Locate shared state under the supplied root without following internal links.

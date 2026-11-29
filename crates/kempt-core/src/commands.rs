@@ -2,24 +2,25 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Subcommand implementations. Glue between the lower-level modules.
 
-use crate::command_args;
+use crate::cache::ktfmt::{self, Platform, RuntimeKind};
+
 use crate::config::{Config, Gjf, HookMode, Ktfmt, NativeMode, ToolSource};
-use crate::formatter_cache::{Cache, Downloader, GjfFlavor, KtfmtFlavor};
-use crate::formatters;
+use crate::formatter_cache::{Cache, Downloader, GjfFlavor};
+use crate::formatters::{self, ArgfileSyntax};
 use crate::git::GitContext;
 use crate::gradle_dependencies;
 use crate::hook::{self, StagingCheck};
 use crate::license::SourceKind;
 use crate::paths::{self, Scope};
-use crate::pipeline::{self, Headers, PipelineReport};
+use crate::pipeline::{self, Headers};
 use crate::process_output::Capture;
+use crate::rustfmt::{self, Rustfmt};
 use anyhow::{anyhow, Context, Result};
 use globset::GlobSet;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 const EXPERIMENTAL_PARTIAL_GJF_ENV: &str = "KEMPT_EXPERIMENTAL_PARTIAL_GJF";
 const EXPERIMENTAL_PARTIAL_KTFMT_ENV: &str = "KEMPT_EXPERIMENTAL_PARTIAL_KTFMT";
@@ -44,11 +45,12 @@ impl FormatOutcome {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 struct FormatOptions<'a> {
     capture: &'a Capture,
     check: bool,
-    ignore_excludes: bool,
+    /// Built once per run and shared by every formatting step.
+    scopes: &'a ToolScopes,
 }
 
 /// Inputs shared by formatting steps during one command execution.
@@ -94,15 +96,16 @@ pub(crate) fn run_format_with_runtime(
     runtime: &Runtime<'_>,
 ) -> Result<FormatOutcome> {
     let force = matches!(scope, Scope::Explicit { force: true, .. });
-    let options = FormatOptions {
-        capture: runtime.capture,
-        check,
-        ignore_excludes: force,
-    };
     let candidates = collect_candidates(git, &scope, config)?;
     if candidates.is_empty() {
         return Ok(FormatOutcome::default());
     }
+    let scopes = ToolScopes::build(config, git.root(), force)?;
+    let options = FormatOptions {
+        capture: runtime.capture,
+        check,
+        scopes: &scopes,
+    };
     let mut outcome = apply_pipeline(config, git.root(), &candidates, options, runtime.year)?;
     apply_external_formatters(
         config,
@@ -167,11 +170,10 @@ impl PartialFormattingOptions {
             .enabled_formatters()
             .map(PartialFormatter::supported_description)
             .collect();
-        match descriptions.as_slice() {
-            [] => "no files".to_string(),
-            [only] => (*only).to_string(),
-            [first, second] => format!("{first} and {second}"),
-            _ => descriptions.join(", "),
+        if descriptions.is_empty() {
+            "no files".to_string()
+        } else {
+            descriptions.join(" and ")
         }
     }
 }
@@ -293,6 +295,12 @@ pub(crate) fn run_hook_with_runtime(
         return Ok(FormatOutcome::default());
     }
     let check_mode = matches!(config.hook.mode, HookMode::Check);
+    let scopes = ToolScopes::build(config, git.root(), false)?;
+    let options = FormatOptions {
+        capture: runtime.capture,
+        check: check_mode,
+        scopes: &scopes,
+    };
     let mut normal_candidates = candidates.clone();
     let mut partial_pipeline_files: Vec<PathBuf> = Vec::new();
     let mut partial_targets: Vec<(PartialFormatter, Vec<PathBuf>)> = Vec::new();
@@ -301,16 +309,16 @@ pub(crate) fn run_hook_with_runtime(
         match hook::check_partial_staging(git, &candidates)? {
             StagingCheck::Safe => {}
             StagingCheck::PartialStage { files } => {
-                let plan = partial_formatting_plan(config, git.root(), &files, partial_options)?;
+                let plan = partial_formatting_plan(config, &scopes, &files, partial_options);
                 if plan.unhandled.is_empty() {
                     normal_candidates.retain(|p| !plan.handled.contains(p));
                     partial_pipeline_files = plan.handled.into_iter().collect();
                     partial_targets = partial_formatter_targets(
                         config,
-                        git.root(),
+                        &scopes,
                         &partial_pipeline_files,
                         partial_options,
-                    )?;
+                    );
                 } else {
                     return Err(crate::commands::HookFailure {
                         detail: hook::format_partial_stage_error(&plan.unhandled),
@@ -322,28 +330,14 @@ pub(crate) fn run_hook_with_runtime(
         }
     }
 
-    let mut outcome = apply_pipeline(
-        config,
-        git.root(),
-        &normal_candidates,
-        FormatOptions {
-            capture: runtime.capture,
-            check: check_mode,
-            ignore_excludes: false,
-        },
-        year,
-    )?;
+    let mut outcome = apply_pipeline(config, git.root(), &normal_candidates, options, year)?;
     apply_external_formatters(
         config,
         cache,
         downloader,
         git.root(),
         &normal_candidates,
-        FormatOptions {
-            capture: runtime.capture,
-            check: check_mode,
-            ignore_excludes: false,
-        },
+        options,
         &mut outcome,
     )?;
     let mut partial_changed = BTreeSet::new();
@@ -351,6 +345,7 @@ pub(crate) fn run_hook_with_runtime(
         partial_changed.extend(apply_partial_pipeline_to_index(
             config,
             git,
+            &scopes,
             &partial_pipeline_files,
             year,
         )?);
@@ -394,21 +389,20 @@ struct PartialFormattingPlan {
 
 fn partial_formatting_plan(
     config: &Config,
-    repo_root: &Path,
+    scopes: &ToolScopes,
     files: &[PathBuf],
     options: PartialFormattingOptions,
-) -> Result<PartialFormattingPlan> {
-    let scopes = ToolScopes::build(config, repo_root, false)?;
+) -> PartialFormattingPlan {
     let mut handled = BTreeSet::new();
     let mut unhandled = Vec::new();
     for path in files {
-        if partial_file_supported(config, &scopes, path, options) {
+        if partial_file_supported(config, scopes, path, options) {
             handled.insert(path.clone());
         } else {
             unhandled.push(path.clone());
         }
     }
-    Ok(PartialFormattingPlan { handled, unhandled })
+    PartialFormattingPlan { handled, unhandled }
 }
 
 fn partial_file_supported(
@@ -552,11 +546,9 @@ pub fn keep_paths_for_config(config: &Config, repo_root: &Path, cache: &Cache) -
     if let Some(kt) = &config.ktfmt {
         if let ToolSource::Cached(v) = kt.source(repo_root) {
             keep.push(cache.ktfmt_path(&v));
-            if kt.native != NativeMode::Never {
+            if kt.native != NativeMode::Never && ktfmt::native_supported_for_version(&v) {
                 if let Some(asset) = crate::formatter_cache::current_ktfmt_native_asset() {
-                    if crate::formatter_cache::ktfmt_native_supported_for_version(&v) {
-                        keep.push(cache.ktfmt_native_path(&v, &asset));
-                    }
+                    keep.push(cache.ktfmt_native_path(&v, &asset));
                 }
             }
         }
@@ -618,18 +610,16 @@ fn ensure_ktfmt_artifact(
     cache: &Cache,
     downloader: &dyn Downloader,
 ) -> Result<formatters::Invoker> {
-    let prefer = !matches!(kt.native, NativeMode::Never);
-    let require = matches!(kt.native, NativeMode::Always);
-    match crate::formatter_cache::resolve_ktfmt_flavor(version, prefer, require)? {
-        KtfmtFlavor::Jar => {
-            let path = cache.ensure_ktfmt(version, downloader)?;
-            Ok(formatters::Invoker::Jar(path))
-        }
-        KtfmtFlavor::Native(asset) => {
-            let path = cache.ensure_ktfmt_native(version, &asset, downloader)?;
-            Ok(formatters::Invoker::Native(path))
-        }
-    }
+    Ok(
+        match crate::formatter_cache::resolve_ktfmt_runtime(version, kt.native)? {
+            RuntimeKind::Jar => formatters::Invoker::Jar(cache.ensure_ktfmt(version, downloader)?),
+            RuntimeKind::Native => formatters::Invoker::Native(cache.ensure_ktfmt_native(
+                version,
+                Platform::current(),
+                downloader,
+            )?),
+        },
+    )
 }
 
 /// Resolve a [`Ktfmt`] config to either a JVM jar or native binary.
@@ -641,7 +631,7 @@ fn resolve_ktfmt_invoker(
 ) -> Result<formatters::Invoker> {
     match kt.source(repo_root) {
         ToolSource::Cached(version) => ensure_ktfmt_artifact(&version, kt, cache, downloader),
-        ToolSource::Local(path) => resolve_local_invoker("ktfmt", path),
+        ToolSource::Local(path) => local_invoker("ktfmt", path),
     }
 }
 
@@ -652,18 +642,14 @@ fn ensure_gjf_artifact(
     cache: &Cache,
     downloader: &dyn Downloader,
 ) -> Result<formatters::Invoker> {
-    let prefer = !matches!(g.native, NativeMode::Never);
-    let require = matches!(g.native, NativeMode::Always);
-    match crate::formatter_cache::resolve_gjf_flavor(version, prefer, require)? {
-        GjfFlavor::Jar => {
-            let path = cache.ensure_gjf_jar(version, downloader)?;
-            Ok(formatters::Invoker::Jar(path))
-        }
-        GjfFlavor::Native(asset) => {
-            let path = cache.ensure_gjf_native(version, &asset, downloader)?;
-            Ok(formatters::Invoker::Native(path))
-        }
-    }
+    Ok(
+        match crate::formatter_cache::resolve_gjf_flavor(version, g.native)? {
+            GjfFlavor::Jar => formatters::Invoker::Jar(cache.ensure_gjf_jar(version, downloader)?),
+            GjfFlavor::Native(asset) => {
+                formatters::Invoker::Native(cache.ensure_gjf_native(version, &asset, downloader)?)
+            }
+        },
+    )
 }
 
 /// Resolve a [`Gjf`] config to an [`formatters::Invoker`] (either a jar or
@@ -677,22 +663,23 @@ fn resolve_gjf_invoker(
 ) -> Result<formatters::Invoker> {
     match g.source(repo_root) {
         ToolSource::Cached(version) => ensure_gjf_artifact(&version, g, cache, downloader),
-        ToolSource::Local(path) => resolve_local_invoker("gjf", path),
+        ToolSource::Local(path) => local_invoker("gjf", path),
     }
 }
 
-fn resolve_local_invoker(tool: &str, path: PathBuf) -> Result<formatters::Invoker> {
+/// Invoke an artifact on disk. The file extension decides how: `.jar` runs
+/// via java, and anything else runs as a native binary.
+fn local_invoker(tool: &str, path: PathBuf) -> Result<formatters::Invoker> {
     if !path.exists() {
         anyhow::bail!("{tool} binary not found: {}", path.display());
     }
-    // Detect by file extension: `.jar` runs via java, anything else is
-    // treated as a native binary.
-    let is_jar = path.extension().and_then(|e| e.to_str()) == Some("jar");
-    Ok(if is_jar {
-        formatters::Invoker::Jar(path)
-    } else {
-        formatters::Invoker::Native(path)
-    })
+    Ok(
+        if path.extension().and_then(|e| e.to_str()) == Some("jar") {
+            formatters::Invoker::Jar(path)
+        } else {
+            formatters::Invoker::Native(path)
+        },
+    )
 }
 
 fn resolve_gradle_dependencies_sorter_invoker(
@@ -707,18 +694,7 @@ fn resolve_gradle_dependencies_sorter_invoker(
         }
         ToolSource::Local(path) => path,
     };
-    if !path.exists() {
-        anyhow::bail!(
-            "Gradle Dependencies Sorter binary not found: {}",
-            path.display()
-        );
-    }
-    let is_jar = path.extension().and_then(|e| e.to_str()) == Some("jar");
-    Ok(if is_jar {
-        formatters::Invoker::Jar(path)
-    } else {
-        formatters::Invoker::Native(path)
-    })
+    local_invoker("Gradle Dependencies Sorter", path)
 }
 
 /// Outcome of `kempt vendor`. `entries` lists newly-copied artifacts;
@@ -749,55 +725,48 @@ pub fn run_vendor(
     downloader: &dyn Downloader,
     target_dir: &Path,
 ) -> Result<VendorOutcome> {
-    let abs_target = if target_dir.is_absolute() {
-        target_dir.to_path_buf()
-    } else {
-        repo_root.join(target_dir)
-    };
+    let abs_target = repo_root.join(target_dir);
     std::fs::create_dir_all(&abs_target)
         .with_context(|| format!("create {}", abs_target.display()))?;
 
     let mut outcome = VendorOutcome::default();
-
-    if let Some(kt) = &config.ktfmt {
-        match kt.source(repo_root) {
-            ToolSource::Cached(v) => {
-                let invoker = ensure_ktfmt_artifact(&v, kt, cache, downloader)?;
-                let src = invoker.artifact_path().to_path_buf();
-                let entry = copy_into("ktfmt", &v, &src, &abs_target, target_dir)?;
+    // Copies the artifact `ensure` returns for a cached tool, or records a
+    // vendored tool as skipped.
+    let mut vendor = |tool: &'static str,
+                      source: ToolSource,
+                      ensure: &dyn Fn(&str) -> Result<PathBuf>|
+     -> Result<()> {
+        match source {
+            ToolSource::Cached(version) => {
+                let src = ensure(&version)?;
+                let entry = copy_into(tool, &version, &src, &abs_target, target_dir)?;
                 outcome.entries.push(entry);
             }
-            ToolSource::Local(_) => outcome.skipped.push("ktfmt"),
+            ToolSource::Local(_) => outcome.skipped.push(tool),
         }
+        Ok(())
+    };
+
+    // ktfmt and gjf vendor whichever artifact the config resolves to (jar or
+    // native). The cache filename already encodes the flavor.
+    if let Some(kt) = &config.ktfmt {
+        vendor("ktfmt", kt.source(repo_root), &|v| {
+            Ok(ensure_ktfmt_artifact(v, kt, cache, downloader)?
+                .artifact_path()
+                .to_path_buf())
+        })?;
     }
     if let Some(g) = &config.gjf {
-        match g.source(repo_root) {
-            ToolSource::Cached(v) => {
-                // Vendor whichever artifact this config resolves to (jar or
-                // native). Filename in the cache already encodes the flavor.
-                let invoker = ensure_gjf_artifact(&v, g, cache, downloader)?;
-                let src = invoker.artifact_path().to_path_buf();
-                let entry = copy_into("gjf", &v, &src, &abs_target, target_dir)?;
-                outcome.entries.push(entry);
-            }
-            ToolSource::Local(_) => outcome.skipped.push("gjf"),
-        }
+        vendor("gjf", g.source(repo_root), &|v| {
+            Ok(ensure_gjf_artifact(v, g, cache, downloader)?
+                .artifact_path()
+                .to_path_buf())
+        })?;
     }
     if let Some(g) = &config.gradle_dependencies_sorter {
-        match g.source(repo_root) {
-            ToolSource::Cached(v) => {
-                let src = cache.ensure_gradle_dependencies_sorter(&v, downloader)?;
-                let entry = copy_into(
-                    "gradle-dependencies-sorter",
-                    &v,
-                    &src,
-                    &abs_target,
-                    target_dir,
-                )?;
-                outcome.entries.push(entry);
-            }
-            ToolSource::Local(_) => outcome.skipped.push("gradle-dependencies-sorter"),
-        }
+        vendor("gradle-dependencies-sorter", g.source(repo_root), &|v| {
+            cache.ensure_gradle_dependencies_sorter(v, downloader)
+        })?;
     }
 
     Ok(outcome)
@@ -816,11 +785,8 @@ fn copy_into(
     let dest = abs_target.join(filename);
     std::fs::copy(src, &dest)
         .with_context(|| format!("copy {} -> {}", src.display(), dest.display()))?;
-    let config_value = if rel_target.is_absolute() {
-        dest.clone()
-    } else {
-        rel_target.join(filename)
-    };
+    let config_value = rel_target.join(filename);
+
     Ok(VendorEntry {
         tool,
         version: version.to_string(),
@@ -860,90 +826,109 @@ fn collect_candidates(
     Ok(paths::apply_global_excludes(universe, &global_exclude))
 }
 
+/// Include and exclude globsets for one tool.
+type ToolScope = (GlobSet, GlobSet);
+
 /// Per-tool globsets resolved from config, used to decide which files each
-/// tool processes.
+/// tool processes. `None` means the tool is not configured.
 struct ToolScopes {
-    ktfmt: Option<(GlobSet, GlobSet)>,
-    gjf: Option<(GlobSet, GlobSet)>,
-    gradle_dependencies_sorter: Option<(GlobSet, GlobSet)>,
-    rustfmt: Option<(GlobSet, GlobSet)>,
-    whitespace: (GlobSet, GlobSet),
+    ktfmt: Option<ToolScope>,
+    gjf: Option<ToolScope>,
+    gradle_dependencies_sorter: Option<ToolScope>,
+    rustfmt: Option<ToolScope>,
+    whitespace: ToolScope,
     ignore_excludes: bool,
 }
 
 impl ToolScopes {
     fn build(config: &Config, repo_root: &Path, ignore_excludes: bool) -> Result<Self> {
-        let ktfmt = match &config.ktfmt {
-            Some(kt) => {
-                let rp = kt.resolve_paths(repo_root)?;
-                Some(paths::tool_globset(&rp)?)
-            }
-            None => None,
+        let scope = |paths: Result<crate::config::ResolvedPaths>| {
+            paths.and_then(|paths| paths::tool_globset(&paths))
         };
-        let gjf = match &config.gjf {
-            Some(g) => {
-                let rp = g.resolve_paths(repo_root)?;
-                Some(paths::tool_globset(&rp)?)
-            }
-            None => None,
-        };
-        let gradle_dependencies_sorter = match &config.gradle_dependencies_sorter {
-            Some(g) => {
-                let rp = g.resolve_paths(repo_root)?;
-                Some(paths::tool_globset(&rp)?)
-            }
-            None => None,
-        };
-        let rustfmt = match &config.rustfmt {
-            Some(r) => {
-                let rp = r.resolve_paths(repo_root)?;
-                Some(paths::tool_globset(&rp)?)
-            }
-            None => None,
-        };
-        let whitespace = paths::tool_globset(&config.whitespace.resolve_paths(repo_root)?)?;
         Ok(Self {
-            ktfmt,
-            gjf,
-            gradle_dependencies_sorter,
-            rustfmt,
-            whitespace,
+            ktfmt: config
+                .ktfmt
+                .as_ref()
+                .map(|tool| scope(tool.resolve_paths(repo_root)))
+                .transpose()?,
+            gjf: config
+                .gjf
+                .as_ref()
+                .map(|tool| scope(tool.resolve_paths(repo_root)))
+                .transpose()?,
+            gradle_dependencies_sorter: config
+                .gradle_dependencies_sorter
+                .as_ref()
+                .map(|tool| scope(tool.resolve_paths(repo_root)))
+                .transpose()?,
+            rustfmt: config
+                .rustfmt
+                .as_ref()
+                .map(|tool| scope(tool.resolve_paths(repo_root)))
+                .transpose()?,
+            whitespace: scope(config.whitespace.resolve_paths(repo_root))?,
             ignore_excludes,
         })
     }
 
+    fn matches(&self, scope: Option<&ToolScope>, path: &Path) -> bool {
+        scope.is_some_and(|(include, exclude)| {
+            include.is_match(path) && (self.ignore_excludes || !exclude.is_match(path))
+        })
+    }
+
     fn matches_ktfmt(&self, path: &Path) -> bool {
-        match &self.ktfmt {
-            Some((inc, exc)) => inc.is_match(path) && (self.ignore_excludes || !exc.is_match(path)),
-            None => false,
-        }
+        self.matches(self.ktfmt.as_ref(), path)
     }
 
     fn matches_gjf(&self, path: &Path) -> bool {
-        match &self.gjf {
-            Some((inc, exc)) => inc.is_match(path) && (self.ignore_excludes || !exc.is_match(path)),
-            None => false,
-        }
+        self.matches(self.gjf.as_ref(), path)
     }
 
     fn matches_gradle_dependencies_sorter(&self, path: &Path) -> bool {
-        match &self.gradle_dependencies_sorter {
-            Some((inc, exc)) => inc.is_match(path) && (self.ignore_excludes || !exc.is_match(path)),
-            None => false,
-        }
+        self.matches(self.gradle_dependencies_sorter.as_ref(), path)
     }
 
     fn matches_rustfmt(&self, path: &Path) -> bool {
-        match &self.rustfmt {
-            Some((inc, exc)) => inc.is_match(path) && (self.ignore_excludes || !exc.is_match(path)),
-            None => false,
-        }
+        self.matches(self.rustfmt.as_ref(), path)
     }
 
     fn matches_whitespace(&self, path: &Path) -> bool {
-        let (inc, exc) = &self.whitespace;
-        inc.is_match(path) && (self.ignore_excludes || !exc.is_match(path))
+        self.matches(Some(&self.whitespace), path)
     }
+}
+
+/// License header and whitespace settings for `rel`, or `None` when no
+/// in-process step applies.
+fn in_process_steps<'a>(
+    headers: &'a Headers,
+    whitespace: crate::whitespace::Options,
+    scopes: &ToolScopes,
+    rel: &Path,
+) -> Option<(Option<pipeline::HeaderArg<'a>>, crate::whitespace::Options)> {
+    // License-header insertion is determined by file kind (extension)
+    // plus the per-tool excludes list. Tool path scope (e.g. ktfmt's
+    // include/exclude) is intentionally *not* gating here: headers and
+    // formatter routing are separate concerns. A user can configure a
+    // global `[license-header]` without configuring `[ktfmt]` and
+    // still get headers in their kt files.
+    let header = SourceKind::from_path(rel).and_then(|kind| {
+        headers
+            .for_kind(kind)
+            .filter(|header| !header.is_excluded(rel))
+            .map(|header| (kind, header.rendered.as_str(), header.marker.as_str()))
+    });
+    // Whitespace passes only run if the file is in the whitespace tool's
+    // scope.
+    let whitespace = if scopes.matches_whitespace(rel) {
+        whitespace
+    } else {
+        crate::whitespace::Options::default()
+    };
+    if header.is_none() && !whitespace.strip_trailing && !whitespace.final_newline {
+        return None;
+    }
+    Some((header, whitespace))
 }
 
 fn apply_pipeline(
@@ -955,102 +940,48 @@ fn apply_pipeline(
 ) -> Result<FormatOutcome> {
     let headers = Headers::build(config, repo_root, year)?;
     let ws_opts = crate::whitespace::Options::from(&config.whitespace);
-    let scopes = ToolScopes::build(config, repo_root, options.ignore_excludes)?;
-    let mut report = PipelineReport::default();
+    let mut outcome = FormatOutcome::default();
 
     for rel in files {
-        let abs = repo_root.join(rel);
-        let kind = SourceKind::from_path(rel);
-
-        // License-header insertion is determined by file kind (extension)
-        // plus the per-tool excludes list. Tool path scope (e.g. ktfmt's
-        // include/exclude) is intentionally *not* gating here: headers and
-        // formatter routing are separate concerns. A user can configure a
-        // global `[license-header]` without configuring `[ktfmt]` and
-        // still get headers in their kt files.
-        let header_arg = kind.and_then(|kind| {
-            headers.for_kind(kind).and_then(|h| {
-                if h.is_excluded(rel) {
-                    None
-                } else {
-                    Some((kind, h.rendered.as_str(), h.marker.as_str()))
-                }
-            })
-        });
-
-        // Whitespace passes only run if the file is in the whitespace tool's
-        // scope.
-        let effective_ws = if scopes.matches_whitespace(rel) {
-            ws_opts
-        } else {
-            crate::whitespace::Options::default()
-        };
-
-        // Skip files that wouldn't be touched by any in-process step.
-        if header_arg.is_none() && !effective_ws.strip_trailing && !effective_ws.final_newline {
+        let Some((header, whitespace)) = in_process_steps(&headers, ws_opts, options.scopes, rel)
+        else {
             continue;
-        }
-
+        };
+        let abs = repo_root.join(rel);
         let content =
             std::fs::read_to_string(&abs).with_context(|| format!("read {}", abs.display()))?;
-        let (new_content, file_report) =
-            pipeline::process_content(&content, header_arg, effective_ws);
-        if file_report.changed() {
-            report.record(rel, &file_report);
+        if let Some(new_content) = pipeline::process_content(&content, header, whitespace) {
             if !options.check {
                 std::fs::write(&abs, new_content)
                     .with_context(|| format!("write {}", abs.display()))?;
             }
+            outcome.changed.insert(rel.clone());
         }
     }
 
-    let mut outcome = FormatOutcome::default();
-    for p in report.changed {
-        outcome.changed.insert(p);
-    }
-    if options.check && !outcome.changed.is_empty() {
-        outcome.check_failed = true;
-    }
+    outcome.check_failed = options.check && !outcome.changed.is_empty();
     Ok(outcome)
 }
 
 fn apply_partial_pipeline_to_index(
     config: &Config,
     git: &dyn GitContext,
+    scopes: &ToolScopes,
     files: &[PathBuf],
     year: u32,
 ) -> Result<BTreeSet<PathBuf>> {
     let headers = Headers::build(config, git.root(), year)?;
     let ws_opts = crate::whitespace::Options::from(&config.whitespace);
-    let scopes = ToolScopes::build(config, git.root(), false)?;
     let mut changed = BTreeSet::new();
 
     for rel in files {
-        let kind = SourceKind::from_path(rel);
-        let header_arg = kind.and_then(|kind| {
-            headers.for_kind(kind).and_then(|h| {
-                if h.is_excluded(rel) {
-                    None
-                } else {
-                    Some((kind, h.rendered.as_str(), h.marker.as_str()))
-                }
-            })
-        });
-        let effective_ws = if scopes.matches_whitespace(rel) {
-            ws_opts
-        } else {
-            crate::whitespace::Options::default()
-        };
-        if header_arg.is_none() && !effective_ws.strip_trailing && !effective_ws.final_newline {
+        let Some((header, whitespace)) = in_process_steps(&headers, ws_opts, scopes, rel) else {
             continue;
-        }
-
+        };
         let staged_contents = git.read_staged_file(rel)?;
         let content = String::from_utf8(staged_contents)
             .with_context(|| format!("staged file is not utf8: {}", rel.display()))?;
-        let (new_content, file_report) =
-            pipeline::process_content(&content, header_arg, effective_ws);
-        if file_report.changed() {
+        if let Some(new_content) = pipeline::process_content(&content, header, whitespace) {
             git.update_staged_file(rel, new_content.as_bytes())?;
             changed.insert(rel.clone());
         }
@@ -1089,7 +1020,7 @@ fn apply_jvm_formatters(
     options: FormatOptions,
     outcome: &mut FormatOutcome,
 ) -> Result<()> {
-    let scopes = ToolScopes::build(config, repo_root, options.ignore_excludes)?;
+    let scopes = options.scopes;
     let kt_files: Vec<PathBuf> = files
         .iter()
         .filter(|p| scopes.matches_ktfmt(p))
@@ -1107,11 +1038,17 @@ fn apply_jvm_formatters(
             let invoker = invoker.with_context(repo_root, options.capture);
             let base = formatters::ktfmt_args(kt.style, options.check, kt.editorconfig);
             if options.check {
-                let run = formatters::run_ktfmt_argfile_check("ktfmt", &invoker, base, &kt_files)?;
+                let run = formatters::check_files(
+                    "ktfmt",
+                    &invoker,
+                    ArgfileSyntax::Lines,
+                    base,
+                    &kt_files,
+                )?;
                 merge_jvm_check_run(outcome, repo_root, run);
             } else {
                 let before = snapshot_files(&kt_files)?;
-                formatters::run_ktfmt_argfile("ktfmt", &invoker, base, &kt_files)?;
+                formatters::run_files("ktfmt", &invoker, ArgfileSyntax::Lines, base, &kt_files)?;
                 merge_format_changes(outcome, repo_root, before)?;
             }
         }
@@ -1123,11 +1060,23 @@ fn apply_jvm_formatters(
             let invoker = invoker.with_context(repo_root, options.capture);
             let base = formatters::gjf_args(g.style, options.check);
             if options.check {
-                let run = formatters::run_argfile_check("gjf", &invoker, base, &java_files)?;
+                let run = formatters::check_files(
+                    "gjf",
+                    &invoker,
+                    ArgfileSyntax::Whitespace,
+                    base,
+                    &java_files,
+                )?;
                 merge_jvm_check_run(outcome, repo_root, run);
             } else {
                 let before = snapshot_files(&java_files)?;
-                formatters::run_argfile("gjf", &invoker, base, &java_files)?;
+                formatters::run_files(
+                    "gjf",
+                    &invoker,
+                    ArgfileSyntax::Whitespace,
+                    base,
+                    &java_files,
+                )?;
                 merge_format_changes(outcome, repo_root, before)?;
             }
         }
@@ -1148,10 +1097,9 @@ fn apply_gradle_dependencies_sorter(
     let Some(sorter) = &config.gradle_dependencies_sorter else {
         return Ok(());
     };
-    let scopes = ToolScopes::build(config, repo_root, options.ignore_excludes)?;
     let gradle_files: Vec<PathBuf> = files
         .iter()
-        .filter(|p| scopes.matches_gradle_dependencies_sorter(p))
+        .filter(|p| options.scopes.matches_gradle_dependencies_sorter(p))
         .cloned()
         .collect();
     if gradle_files.is_empty() {
@@ -1171,12 +1119,7 @@ fn apply_gradle_dependencies_sorter(
         outcome.check_failed = true;
     }
     outcome.changed.extend(run.changed);
-    if !run.errors.is_empty() {
-        if !outcome.parse_errors.is_empty() {
-            outcome.parse_errors.push('\n');
-        }
-        outcome.parse_errors.push_str(&run.errors);
-    }
+    formatters::append_line(&mut outcome.parse_errors, &run.errors);
     Ok(())
 }
 
@@ -1190,110 +1133,62 @@ fn apply_rustfmt(
     if config.rustfmt.is_none() {
         return Ok(());
     }
-    let scopes = ToolScopes::build(config, repo_root, options.ignore_excludes)?;
     let rust_files: Vec<PathBuf> = files
         .iter()
-        .filter(|p| scopes.matches_rustfmt(p))
+        .filter(|p| options.scopes.matches_rustfmt(p))
         .cloned()
         .collect();
     if rust_files.is_empty() {
         return Ok(());
     }
 
-    if options.check {
-        for rel in rust_files {
-            let output = cargo_fmt(repo_root, options.check, std::slice::from_ref(&rel))?;
-            options.capture.record("cargo fmt", &output, false, false);
-            if !output.status.success() {
+    let mut rustfmt = Rustfmt::new(repo_root, options.capture);
+    for rel in rust_files {
+        let abs = repo_root.join(&rel);
+        let original = std::fs::read(&abs).with_context(|| format!("read {}", abs.display()))?;
+        match rustfmt.format(&rel, &original)? {
+            rustfmt::Outcome::Formatted(formatted) => {
+                if formatted == original {
+                    continue;
+                }
+                if options.check {
+                    outcome.check_failed = true;
+                } else {
+                    std::fs::write(&abs, formatted)
+                        .with_context(|| format!("write {}", abs.display()))?;
+                }
+                outcome.changed.insert(rel);
+            }
+            rustfmt::Outcome::Failed(diagnostic) => {
+                if !options.check {
+                    return Err(anyhow!("rustfmt failed:\n{diagnostic}"));
+                }
                 outcome.check_failed = true;
                 outcome.changed.insert(rel);
-                append_rustfmt_stderr(outcome, &output.stderr);
+                formatters::append_line(&mut outcome.parse_errors, &diagnostic);
             }
         }
-    } else {
-        let abs_files: Vec<PathBuf> = rust_files.iter().map(|p| repo_root.join(p)).collect();
-        let before = snapshot_files(&abs_files)?;
-        let fixed_args = cargo_fmt_args(false);
-        for chunk in command_args::path_chunks(&fixed_args, &rust_files) {
-            let output = cargo_fmt(repo_root, false, chunk)?;
-            options.capture.record("cargo fmt", &output, false, false);
-            if !output.status.success() {
-                return Err(formatter_failure("cargo fmt", output));
-            }
-        }
-        merge_format_changes(outcome, repo_root, before)?;
     }
     Ok(())
 }
 
-fn cargo_fmt(repo_root: &Path, check: bool, files: &[PathBuf]) -> Result<std::process::Output> {
-    let mut cmd = Command::new("cargo");
-    cmd.args(cargo_fmt_args(check));
-    cmd.current_dir(repo_root);
-    for file in files {
-        cmd.arg(file);
-    }
-    cmd.stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .context("spawn cargo fmt failed")
-}
-
-fn cargo_fmt_args(check: bool) -> Vec<OsString> {
-    let mut args = vec![OsString::from("fmt")];
-    if check {
-        args.push(OsString::from("--check"));
-    }
-    args.push(OsString::from("--"));
-    args
-}
-
-fn append_rustfmt_stderr(outcome: &mut FormatOutcome, stderr: &[u8]) {
-    let stderr = String::from_utf8_lossy(stderr);
-    let trimmed = stderr.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    if !outcome.parse_errors.is_empty() {
-        outcome.parse_errors.push('\n');
-    }
-    outcome.parse_errors.push_str(trimmed);
-}
-
-fn formatter_failure(tool: &str, output: std::process::Output) -> anyhow::Error {
-    let code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let details = [stdout.trim(), stderr.trim()]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    if details.is_empty() {
-        anyhow!("{tool} failed (exit {code})")
-    } else {
-        anyhow!("{tool} failed (exit {code}):\n{details}")
-    }
-}
-
 fn partial_formatter_targets(
     config: &Config,
-    repo_root: &Path,
+    scopes: &ToolScopes,
     files: &[PathBuf],
     options: PartialFormattingOptions,
-) -> Result<Vec<(PartialFormatter, Vec<PathBuf>)>> {
-    let scopes = ToolScopes::build(config, repo_root, false)?;
-    Ok(options
+) -> Vec<(PartialFormatter, Vec<PathBuf>)> {
+    options
         .enabled_formatters()
         .filter_map(|formatter| {
             let matching_files: Vec<PathBuf> = files
                 .iter()
-                .filter(|path| formatter.matches(config, &scopes, path))
+                .filter(|path| formatter.matches(config, scopes, path))
                 .cloned()
                 .collect();
             (!matching_files.is_empty()).then_some((formatter, matching_files))
         })
-        .collect())
+        .collect()
 }
 
 fn apply_partial_formatter_to_index(
@@ -1322,7 +1217,7 @@ fn apply_partial_formatter_invocation_to_index(
     let tool = formatter.tool();
     let mut changed = BTreeSet::new();
     for rel in files {
-        let diff = git.staged_diff(rel, 0)?;
+        let diff = git.staged_diff(rel)?;
         let line_ranges = parse_added_line_ranges(&diff);
         if line_ranges.is_empty() {
             continue;
@@ -1353,7 +1248,7 @@ fn apply_partial_formatter_invocation_to_index(
                 tmp.flush()
                     .with_context(|| format!("flush staged contents for {}", rel.display()))?;
                 let temp_file = [tmp.path().to_path_buf()];
-                formatters::run_argfile(tool, invoker, args, &temp_file)?;
+                formatters::run_files(tool, invoker, ArgfileSyntax::Whitespace, args, &temp_file)?;
                 std::fs::read(tmp.path())
                     .with_context(|| format!("read partial {tool} output for {}", rel.display()))
             })(),
@@ -1418,105 +1313,6 @@ pub enum CheckContext {
     Explicit,
 }
 
-#[cfg(any(feature = "cli", test))]
-impl CheckContext {
-    fn fix_command(&self) -> String {
-        match self {
-            Self::All => "kempt format --all".to_string(),
-            Self::Staged | Self::Hook => "kempt format --staged".to_string(),
-            Self::Touched { base: Some(base) } => {
-                format!("kempt format --touched --base {}", shell_escape_arg(base))
-            }
-            Self::Touched { base: None } => "kempt format --touched".to_string(),
-            Self::Walk => "kempt format --discovery=walk".to_string(),
-            Self::Explicit => "kempt format".to_string(),
-        }
-    }
-
-    fn allows_per_file_suggestion(&self) -> bool {
-        // The hook's trailer is already multi-line and re-stages anyway;
-        // per-file is awkward there. When the user already passed explicit
-        // paths, they've got the file list.
-        !matches!(self, Self::Hook | Self::Explicit)
-    }
-}
-
-/// Threshold above which the per-file copy/paste line is suppressed.
-/// Past this, "kempt format --all" is more practical anyway.
-#[cfg(any(feature = "cli", test))]
-pub const MAX_PER_FILE_SUGGESTION: usize = 30;
-
-#[cfg(any(feature = "cli", test))]
-fn shell_escape(p: &Path) -> String {
-    let s = p.display().to_string();
-    shell_escape_arg(&s)
-}
-
-#[cfg(any(feature = "cli", test))]
-fn shell_escape_arg(s: &str) -> String {
-    let needs_quote = s.is_empty()
-        || s.chars()
-            .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\' | '$' | '`' | '*' | '?'));
-    if !needs_quote {
-        return s.to_string();
-    }
-    // Single-quote, escape any embedded single quotes.
-    let escaped = s.replace('\'', "'\\''");
-    format!("'{escaped}'")
-}
-
-/// Build the actionable summary lines for a check-mode outcome. Returns
-/// nothing when the outcome is clean (no changes, no parse errors).
-#[cfg(any(feature = "cli", test))]
-pub fn render_check_summary(outcome: &FormatOutcome, ctx: CheckContext) -> Vec<String> {
-    let mut lines = Vec::new();
-    let n_changed = outcome.changed.len();
-    let has_errors = outcome.has_parse_errors();
-    if n_changed == 0 && !has_errors {
-        return lines;
-    }
-    let cmd = ctx.fix_command();
-    let (n_word, verb) = if n_changed == 1 {
-        ("file", "needs")
-    } else {
-        ("files", "need")
-    };
-
-    if has_errors && n_changed > 0 {
-        lines.push(format!(
-            "kempt: {n_changed} {n_word} {verb} formatting; some have syntax errors."
-        ));
-        lines.push("  - Fix the syntax errors above".to_string());
-        lines.push(format!("  - Run `{cmd}` to format the rest"));
-    } else if has_errors {
-        lines.push("kempt: syntax errors prevent formatting (see above).".to_string());
-    } else if matches!(&ctx, CheckContext::Hook) {
-        lines.push(format!(
-            "kempt: {n_changed} staged {n_word} {verb} formatting."
-        ));
-        lines.push(format!(
-            "Run `{cmd}` to format and re-stage, then commit again."
-        ));
-        lines.push("Or commit with `--no-verify` to bypass.".to_string());
-    } else if matches!(&ctx, CheckContext::Explicit) {
-        // The user already typed the file list; tell them to swap `check`
-        // for `format`.
-        lines.push(format!(
-            "kempt: {n_changed} {n_word} {verb} formatting. Re-run with `format` instead of `check` to apply."
-        ));
-    } else {
-        lines.push(format!(
-            "kempt: {n_changed} {n_word} {verb} formatting. Run `{cmd}` to apply."
-        ));
-        if ctx.allows_per_file_suggestion() && n_changed <= MAX_PER_FILE_SUGGESTION {
-            let escaped: Vec<String> = outcome.changed.iter().map(|p| shell_escape(p)).collect();
-            lines.push("Or to format just these files:".to_string());
-            lines.push(format!("  kempt format {}", escaped.join(" ")));
-        }
-    }
-    lines
-}
-
 fn merge_jvm_check_run(outcome: &mut FormatOutcome, repo_root: &Path, run: formatters::CheckRun) {
     if !run.success {
         outcome.check_failed = true;
@@ -1526,12 +1322,7 @@ fn merge_jvm_check_run(outcome: &mut FormatOutcome, repo_root: &Path, run: forma
         let rel = p.strip_prefix(repo_root).unwrap_or(p).to_path_buf();
         outcome.changed.insert(rel);
     }
-    if !run.stderr.is_empty() {
-        if !outcome.parse_errors.is_empty() {
-            outcome.parse_errors.push('\n');
-        }
-        outcome.parse_errors.push_str(&run.stderr);
-    }
+    formatters::append_line(&mut outcome.parse_errors, &run.stderr);
 }
 
 fn snapshot_files(files: &[PathBuf]) -> Result<Vec<(PathBuf, Vec<u8>)>> {
@@ -2391,6 +2182,88 @@ diff --git a/Foo.java b/Foo.java\n\
     }
 
     #[test]
+    fn rustfmt_check_reports_only_selected_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "Cargo.toml",
+            "[package]\nname = \"kempt-rust-scope-test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(root, "src/lib.rs", "mod clean;\nmod dirty;\n");
+        write(root, "src/clean.rs", "pub fn clean() {}\n");
+        write(root, "src/dirty.rs", "pub fn dirty()->i32{1}\n");
+        let cfg = config_rustfmt_only();
+        let git = FakeGit::new(root);
+        let cache = Cache::new(root.join(".cache"));
+        let dl = FakeDownloader::new(b"".to_vec());
+        let explicit = |files: &[&str]| Scope::Explicit {
+            files: files.iter().map(PathBuf::from).collect(),
+            force: false,
+        };
+
+        // An unformatted module outside the selection does not fail the check.
+        let out = run_format(
+            &cfg,
+            &git,
+            &cache,
+            &dl,
+            explicit(&["src/clean.rs"]),
+            true,
+            2026,
+        )
+        .unwrap();
+        assert!(out.changed.is_empty());
+        assert!(!out.check_failed);
+
+        let out = run_format(
+            &cfg,
+            &git,
+            &cache,
+            &dl,
+            explicit(&["src/clean.rs", "src/dirty.rs"]),
+            true,
+            2026,
+        )
+        .unwrap();
+        assert_eq!(out.changed, BTreeSet::from([PathBuf::from("src/dirty.rs")]));
+        assert!(out.check_failed);
+    }
+
+    #[test]
+    fn rustfmt_format_leaves_unselected_modules_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "Cargo.toml",
+            "[package]\nname = \"kempt-rust-children-test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(root, "src/lib.rs", "mod child;\npub fn root()->i32{1}\n");
+        write(root, "src/child.rs", "pub fn child()->i32{2}\n");
+        let cfg = config_rustfmt_only();
+        let git = FakeGit::new(root);
+        let cache = Cache::new(root.join(".cache"));
+        let dl = FakeDownloader::new(b"".to_vec());
+        let scope = Scope::Explicit {
+            files: vec![PathBuf::from("src/lib.rs")],
+            force: false,
+        };
+
+        let out = run_format(&cfg, &git, &cache, &dl, scope, false, 2026).unwrap();
+
+        assert_eq!(out.changed, BTreeSet::from([PathBuf::from("src/lib.rs")]));
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+            "mod child;\npub fn root() -> i32 {\n    1\n}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/child.rs")).unwrap(),
+            "pub fn child()->i32{2}\n"
+        );
+    }
+
+    #[test]
     fn run_hook_aborts_on_partial_stage() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -2708,14 +2581,13 @@ diff --git a/Foo.java b/Foo.java\n\
         .unwrap();
         let targets = partial_formatter_targets(
             &cfg,
-            root,
+            &ToolScopes::build(&cfg, root, false).unwrap(),
             &[PathBuf::from("src/Foo.kt")],
             PartialFormattingOptions {
                 ktfmt: true,
                 gjf: false,
             },
-        )
-        .unwrap();
+        );
 
         assert_eq!(
             targets,
@@ -3482,203 +3354,8 @@ diff --git a/Foo.java b/Foo.java\n\
         let binary = dir.path().join("ktfmt");
         std::fs::write(&binary, b"binary").unwrap();
 
-        let invoker = resolve_local_invoker("ktfmt", binary.clone()).unwrap();
+        let invoker = local_invoker("ktfmt", binary.clone()).unwrap();
 
         assert!(matches!(invoker, formatters::Invoker::Native(path) if path == binary));
-    }
-
-    // --- check summary ---
-
-    fn outcome_with(changed: &[&str], parse_errors: &str) -> FormatOutcome {
-        let mut o = FormatOutcome::default();
-        for p in changed {
-            o.changed.insert(PathBuf::from(p));
-        }
-        o.parse_errors = parse_errors.to_string();
-        o
-    }
-
-    #[test]
-    fn check_summary_clean_outcome_returns_no_lines() {
-        let out = FormatOutcome::default();
-        let summary = render_check_summary(&out, CheckContext::All);
-        assert!(summary.is_empty());
-    }
-
-    #[test]
-    fn check_summary_files_only_suggests_kempt_format_all() {
-        let out = outcome_with(&["a.kt", "b.kt"], "");
-        let summary = render_check_summary(&out, CheckContext::All);
-        assert!(
-            summary[0].contains("2 files need formatting. Run `kempt format --all` to apply."),
-            "got: {}",
-            summary[0]
-        );
-    }
-
-    #[test]
-    fn check_summary_singular_pluralizes_correctly() {
-        let out = outcome_with(&["only.kt"], "");
-        let summary = render_check_summary(&out, CheckContext::All);
-        assert!(summary[0].contains("1 file needs formatting"));
-    }
-
-    #[test]
-    fn check_summary_staged_scope_suggests_staged_command() {
-        let out = outcome_with(&["a.kt"], "");
-        let summary = render_check_summary(&out, CheckContext::Staged);
-        assert!(summary[0].contains("kempt format --staged"));
-    }
-
-    #[test]
-    fn check_summary_touched_scope_preserves_explicit_base() {
-        let out = outcome_with(&["a.kt"], "");
-        let summary = render_check_summary(
-            &out,
-            CheckContext::Touched {
-                base: Some("upstream/main".to_string()),
-            },
-        );
-        assert!(summary[0].contains("kempt format --touched --base upstream/main"));
-    }
-
-    #[test]
-    fn check_summary_touched_scope_shell_escapes_explicit_base() {
-        let out = outcome_with(&["a.kt"], "");
-        let summary = render_check_summary(
-            &out,
-            CheckContext::Touched {
-                base: Some("refs/heads/topic$branch".to_string()),
-            },
-        );
-        assert!(summary[0].contains("kempt format --touched --base 'refs/heads/topic$branch'"));
-    }
-
-    #[test]
-    fn check_summary_walk_scope_suggests_walk_command() {
-        let out = outcome_with(&["a.kt"], "");
-        let summary = render_check_summary(&out, CheckContext::Walk);
-        assert!(summary[0].contains("kempt format --discovery=walk"));
-    }
-
-    #[test]
-    fn check_summary_hook_context_uses_multi_line_guidance() {
-        let out = outcome_with(&["a.kt"], "");
-        let summary = render_check_summary(&out, CheckContext::Hook);
-        assert!(summary.iter().any(|l| l.contains("staged file")));
-        assert!(summary.iter().any(|l| l.contains("kempt format --staged")));
-        assert!(summary.iter().any(|l| l.contains("--no-verify")));
-    }
-
-    #[test]
-    fn check_summary_parse_errors_only_describes_them() {
-        let out = outcome_with(&[], "Bad.kt:3:11: error: Expecting ')'");
-        let summary = render_check_summary(&out, CheckContext::All);
-        assert_eq!(
-            summary,
-            vec!["kempt: syntax errors prevent formatting (see above).".to_string()]
-        );
-    }
-
-    #[test]
-    fn check_summary_mixed_failures_lists_both_steps() {
-        let out = outcome_with(&["a.kt", "b.kt"], "Bad.kt:3:11: error: bad");
-        let summary = render_check_summary(&out, CheckContext::All);
-        assert!(summary[0].contains("2 files need formatting"));
-        assert!(summary[0].contains("syntax errors"));
-        assert!(summary.iter().any(|l| l.contains("Fix the syntax errors")));
-        assert!(summary.iter().any(|l| l.contains("kempt format")));
-    }
-
-    #[test]
-    fn check_summary_includes_per_file_command_when_under_threshold() {
-        let out = outcome_with(&["src/Foo.kt", "src/Bar.kt"], "");
-        let summary = render_check_summary(&out, CheckContext::All);
-        // Path list is included as a copy/pasteable command.
-        let joined = summary.join("\n");
-        assert!(
-            joined.contains("kempt format src/Bar.kt src/Foo.kt"),
-            "expected per-file command, got:\n{joined}"
-        );
-        assert!(joined.contains("Or to format just these files:"));
-    }
-
-    #[test]
-    fn check_summary_omits_per_file_command_above_threshold() {
-        let many: Vec<String> = (0..MAX_PER_FILE_SUGGESTION + 1)
-            .map(|i| format!("file_{i}.kt"))
-            .collect();
-        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
-        let out = outcome_with(&refs, "");
-        let summary = render_check_summary(&out, CheckContext::All);
-        let joined = summary.join("\n");
-        assert!(
-            !joined.contains("Or to format just these files"),
-            "should suppress per-file command above threshold, got:\n{joined}"
-        );
-    }
-
-    #[test]
-    fn check_summary_hook_context_skips_per_file_suggestion() {
-        let out = outcome_with(&["a.kt", "b.kt"], "");
-        let summary = render_check_summary(&out, CheckContext::Hook);
-        let joined = summary.join("\n");
-        assert!(!joined.contains("Or to format just these files"));
-    }
-
-    #[test]
-    fn check_summary_explicit_context_tells_user_to_swap_check_for_format() {
-        let out = outcome_with(&["a.kt", "b.kt"], "");
-        let summary = render_check_summary(&out, CheckContext::Explicit);
-        let joined = summary.join("\n");
-        assert!(joined.contains("Re-run with `format` instead of `check`"));
-        assert!(
-            !joined.contains("Or to format just these files"),
-            "explicit context shouldn't list files back: {joined}"
-        );
-    }
-
-    #[test]
-    fn check_summary_quotes_paths_with_spaces() {
-        let out = outcome_with(&["src/has space.kt", "src/Plain.kt"], "");
-        let summary = render_check_summary(&out, CheckContext::All);
-        let joined = summary.join("\n");
-        assert!(joined.contains("'src/has space.kt'"));
-        assert!(joined.contains(" src/Plain.kt"));
-    }
-
-    #[test]
-    fn check_summary_does_not_print_paths_in_main_summary_line() {
-        // The first line is the "N files need formatting" summary; that
-        // line shouldn't include path text. A dedicated subsequent line
-        // does, but only when allowed.
-        let out = outcome_with(&["a/very/long/path/Foo.kt"], "");
-        let summary = render_check_summary(&out, CheckContext::All);
-        assert!(!summary[0].contains("Foo.kt"));
-    }
-
-    // --- shell_escape ---
-
-    #[test]
-    fn shell_escape_leaves_simple_paths_alone() {
-        assert_eq!(shell_escape(Path::new("src/Foo.kt")), "src/Foo.kt");
-        assert_eq!(shell_escape(Path::new("a/b/c/Bar.java")), "a/b/c/Bar.java");
-    }
-
-    #[test]
-    fn shell_escape_quotes_paths_with_spaces() {
-        assert_eq!(shell_escape(Path::new("with space.kt")), "'with space.kt'");
-    }
-
-    #[test]
-    fn shell_escape_escapes_embedded_single_quotes() {
-        // POSIX-safe: end the quote, escape the apostrophe, restart the quote.
-        assert_eq!(shell_escape(Path::new("ain't.kt")), r#"'ain'\''t.kt'"#);
-    }
-
-    #[test]
-    fn shell_escape_quotes_glob_metachars() {
-        assert_eq!(shell_escape(Path::new("foo*.kt")), "'foo*.kt'");
-        assert_eq!(shell_escape(Path::new("foo?.kt")), "'foo?.kt'");
     }
 }

@@ -8,34 +8,10 @@ use crate::license::{self, SourceKind};
 use crate::whitespace;
 use anyhow::{Context, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-/// Per-file outcome for the in-process steps.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct FileReport {
-    pub header_added: bool,
-    pub whitespace_fixed: bool,
-}
-
-impl FileReport {
-    pub fn changed(&self) -> bool {
-        self.header_added || self.whitespace_fixed
-    }
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct PipelineReport {
-    /// Files that were (or would be) modified by the in-process steps.
-    pub changed: Vec<PathBuf>,
-}
-
-impl PipelineReport {
-    pub fn record(&mut self, path: &Path, r: &FileReport) {
-        if r.changed() {
-            self.changed.push(path.to_path_buf());
-        }
-    }
-}
+/// A header to apply: the file kind, rendered header, and detection marker.
+pub type HeaderArg<'a> = (SourceKind, &'a str, &'a str);
 
 /// Materialized license header data for one tool's languages.
 #[derive(Debug)]
@@ -77,19 +53,16 @@ pub struct Headers {
 
 impl Headers {
     pub fn build(config: &Config, repo_root: &Path, year: u32) -> Result<Self> {
-        let kotlin = match config.ktfmt_header() {
-            Some(r) => Some(HeaderSpec::load(&r, repo_root, year)?),
-            None => None,
+        let load = |header: Option<ResolvedHeader>| {
+            header
+                .map(|header| HeaderSpec::load(&header, repo_root, year))
+                .transpose()
         };
-        let java = match config.gjf_header() {
-            Some(r) => Some(HeaderSpec::load(&r, repo_root, year)?),
-            None => None,
-        };
-        let rust = match config.rustfmt_header() {
-            Some(r) => Some(HeaderSpec::load(&r, repo_root, year)?),
-            None => None,
-        };
-        Ok(Self { kotlin, java, rust })
+        Ok(Self {
+            kotlin: load(config.ktfmt_header())?,
+            java: load(config.gjf_header())?,
+            rust: load(config.rustfmt_header())?,
+        })
     }
 
     pub fn for_kind(&self, kind: SourceKind) -> Option<&HeaderSpec> {
@@ -124,36 +97,30 @@ fn load_excludes(path: Option<&Path>, repo_root: &Path) -> Result<GlobSet> {
     builder.build().context("build exclude globset")
 }
 
-/// Apply the in-process pipeline to a single file's content.
-/// Returns the new content (which may equal the old content) and a report.
+/// Apply the in-process pipeline to a single file's content. Returns the new
+/// content, or `None` when no step changes the file.
 pub fn process_content(
     content: &str,
-    header: Option<(SourceKind, &str, &str)>, // (kind, rendered, marker)
+    header: Option<HeaderArg<'_>>,
     ws: whitespace::Options,
-) -> (String, FileReport) {
-    let mut report = FileReport::default();
-    let mut current = std::borrow::Cow::Borrowed(content);
-
+) -> Option<String> {
+    let mut changed = None;
     if let Some((kind, rendered, marker)) = header {
-        if !license::has_header(&current, marker) {
-            let new = license::insert_header(&current, rendered, kind);
-            current = std::borrow::Cow::Owned(new);
-            report.header_added = true;
+        if !license::has_header(content, marker) {
+            changed = Some(license::insert_header(content, rendered, kind));
         }
     }
-
-    if (ws.strip_trailing || ws.final_newline) && whitespace::diagnose(&current, ws).any() {
-        let fixed = whitespace::fix(&current, ws);
-        current = std::borrow::Cow::Owned(fixed);
-        report.whitespace_fixed = true;
+    let current = changed.as_deref().unwrap_or(content);
+    if whitespace::diagnose(current, ws).any() {
+        changed = Some(whitespace::fix(current, ws));
     }
-
-    (current.into_owned(), report)
+    changed
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn ws_off() -> whitespace::Options {
         whitespace::Options::default()
@@ -168,50 +135,44 @@ mod tests {
 
     #[test]
     fn process_inserts_header_when_missing() {
-        let (out, r) = process_content(
+        let out = process_content(
             "package foo\n",
             Some((SourceKind::Kotlin, "// (c) 2026\n", "(c)")),
             ws_off(),
-        );
-        assert!(r.header_added);
+        )
+        .unwrap();
         assert!(out.starts_with("// (c) 2026"));
     }
 
     #[test]
     fn process_skips_header_when_present() {
-        let (_out, r) = process_content(
+        let out = process_content(
             "// (c) 2025\npackage foo\n",
             Some((SourceKind::Kotlin, "// (c) 2026\n", "(c)")),
             ws_off(),
         );
-        assert!(!r.header_added);
+        assert_eq!(out, None);
     }
 
     #[test]
     fn process_fixes_whitespace_when_dirty() {
-        let (out, r) = process_content("package foo   \n", None, ws_on());
-        assert!(r.whitespace_fixed);
-        assert_eq!(out, "package foo\n");
+        let out = process_content("package foo   \n", None, ws_on());
+        assert_eq!(out.as_deref(), Some("package foo\n"));
     }
 
     #[test]
     fn process_clean_input_no_changes() {
-        let (out, r) = process_content("package foo\n", None, ws_on());
-        assert!(!r.changed());
-        assert_eq!(out, "package foo\n");
+        assert_eq!(process_content("package foo\n", None, ws_on()), None);
     }
 
     #[test]
     fn process_combines_steps() {
-        let (out, r) = process_content(
+        let out = process_content(
             "package foo   \n",
             Some((SourceKind::Kotlin, "// h\n", "// h")),
             ws_on(),
         );
-        assert!(r.header_added);
-        assert!(r.whitespace_fixed);
-        assert!(out.starts_with("// h\n"));
-        assert!(!out.contains("foo   "));
+        assert_eq!(out.as_deref(), Some("// h\npackage foo\n"));
     }
 
     #[test]
@@ -220,10 +181,9 @@ mod tests {
             strip_trailing: true,
             final_newline: false,
         };
-        let (out, r) = process_content("foo   ", None, opts);
-        assert!(r.whitespace_fixed);
+        let out = process_content("foo   ", None, opts);
         // Stripped trailing spaces but did not add a final newline.
-        assert_eq!(out, "foo");
+        assert_eq!(out.as_deref(), Some("foo"));
     }
 
     #[test]
@@ -232,24 +192,9 @@ mod tests {
             strip_trailing: false,
             final_newline: true,
         };
-        let (out, r) = process_content("foo   ", None, opts);
-        assert!(r.whitespace_fixed);
+        let out = process_content("foo   ", None, opts);
         // Added newline but kept the trailing whitespace.
-        assert_eq!(out, "foo   \n");
-    }
-
-    #[test]
-    fn report_records_only_changed_files() {
-        let mut rep = PipelineReport::default();
-        rep.record(
-            Path::new("a.kt"),
-            &FileReport {
-                header_added: true,
-                whitespace_fixed: false,
-            },
-        );
-        rep.record(Path::new("b.kt"), &FileReport::default());
-        assert_eq!(rep.changed, vec![PathBuf::from("a.kt")]);
+        assert_eq!(out.as_deref(), Some("foo   \n"));
     }
 
     fn header_spec_with_excludes(patterns: &[&str]) -> HeaderSpec {

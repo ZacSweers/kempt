@@ -67,11 +67,8 @@ pub fn resolve_explicit_targets(
     let mut working_tree_files: Option<Vec<PathBuf>> = None;
 
     for target in targets {
-        let absolute = if target.is_absolute() {
-            target.clone()
-        } else {
-            canonical_cwd.join(target)
-        };
+        // `join` keeps absolute targets unchanged.
+        let absolute = canonical_cwd.join(target);
 
         if absolute.exists() {
             let canonical = absolute

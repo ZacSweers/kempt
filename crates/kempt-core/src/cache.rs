@@ -247,6 +247,13 @@ pub(crate) fn ensure_artifact(
     Ok(dest)
 }
 
+/// The `(major, minor)` prefix of a dotted release version, like `(1, 26)`
+/// for `1.26.0`.
+pub(crate) fn major_minor(version: &str) -> Option<(u32, u32)> {
+    let mut parts = version.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
 fn regular_file(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_file() => Ok(true),
