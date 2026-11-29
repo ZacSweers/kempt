@@ -531,20 +531,21 @@ fn file_checksum(path: &Path) -> Result<Option<String>> {
     Ok(Some(format!("{:x}", hash.finalize())))
 }
 
-fn is_regular(path: &Path) -> Result<bool> {
+/// The file type of `path` without following links, or `None` if it is missing.
+fn file_type(path: &Path) -> Result<Option<fs::FileType>> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(metadata.file_type().is_file()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(metadata) => Ok(Some(metadata.file_type())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("stat {}", path.display())),
     }
 }
 
+fn is_regular(path: &Path) -> Result<bool> {
+    Ok(file_type(path)?.is_some_and(|kind| kind.is_file()))
+}
+
 fn is_directory(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => Ok(metadata.file_type().is_dir()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error).with_context(|| format!("stat {}", path.display())),
-    }
+    Ok(file_type(path)?.is_some_and(|kind| kind.is_dir()))
 }
 
 /// Locate shared state under the supplied root without following internal links.

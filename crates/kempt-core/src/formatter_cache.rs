@@ -259,33 +259,15 @@ impl Cache {
     /// List kempt-managed files currently in the cache. Returns an empty list
     /// if the cache directory does not yet exist.
     pub fn list_entries(&self) -> Result<Vec<CacheEntry>> {
-        if !self.root.exists() {
-            return Ok(Vec::new());
-        }
-        let mut entries = Vec::new();
-        for dirent in fs::read_dir(&self.root)
-            .with_context(|| format!("read cache dir {}", self.root.display()))?
-        {
-            let dirent = dirent?;
-            let path = dirent.path();
-            if !dirent.file_type()?.is_file() {
-                continue;
-            }
-            let name = match path.file_name().and_then(|n| n.to_str()) {
-                Some(n) => n,
-                None => continue,
-            };
-            // Hidden / temp files (e.g. atomic-write `.foo.tmp`) shouldn't show up.
-            if name.starts_with('.') {
-                continue;
-            }
-            if !is_kempt_artifact_name(name) {
-                continue;
-            }
-            let size = dirent.metadata()?.len();
-            entries.push(CacheEntry { path, size });
-        }
-        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        // `list_files` already skips hidden and temporary files.
+        let mut entries = crate::cache::list_files(&self.root)?;
+        entries.retain(|entry| {
+            entry
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_kempt_artifact_name)
+        });
         Ok(entries)
     }
 
