@@ -71,7 +71,7 @@ pub fn current_native_asset() -> Option<NativeAsset> {
 /// Whether gjf publishes the given native asset for `version`. Native builds
 /// started in 1.20.0; linux-arm64 was added in 1.26.0.
 pub fn gjf_native_supported_for_version(version: &str, asset: &NativeAsset) -> bool {
-    let Some((maj, min, _)) = parse_version(version) else {
+    let Some((maj, min)) = crate::cache::major_minor(version) else {
         return false;
     };
     if (maj, min) < (1, 20) {
@@ -125,14 +125,6 @@ pub fn resolve_gjf_flavor(version: &str, mode: NativeMode) -> Result<GjfFlavor> 
     Ok(GjfFlavor::Jar)
 }
 
-fn parse_version(v: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = v.split('.');
-    let major: u32 = parts.next()?.parse().ok()?;
-    let minor: u32 = parts.next()?.parse().ok()?;
-    let patch: u32 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
-    Some((major, minor, patch))
-}
-
 use crate::cache::{ensure_artifact, ArtifactFormat, ArtifactRequest};
 pub use crate::cache::{CacheEntry, Downloader};
 
@@ -150,15 +142,12 @@ impl Cache {
     }
 
     pub fn ktfmt_path(&self, version: &str) -> PathBuf {
-        self.root.join(format!("ktfmt-{version}.jar"))
+        self.root.join(ktfmt::jar_cache_name(version))
     }
 
     /// Path for the ktfmt native binary on the given platform asset.
     pub fn ktfmt_native_path(&self, version: &str, asset: &KtfmtNativeAsset) -> PathBuf {
-        self.root.join(format!(
-            "ktfmt-{version}-{}{}",
-            asset.asset, asset.exe_suffix
-        ))
+        self.root.join(ktfmt::native_cache_name(version, asset))
     }
 
     /// Path for the gjf JVM jar (no platform/arch suffix).

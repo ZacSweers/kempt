@@ -162,7 +162,7 @@ pub fn resolve(version: &str, platform: Platform, runtime: RuntimeKind) -> Resul
     let (asset_name, cache_name, native) = match runtime {
         RuntimeKind::Jar => (
             format!("ktfmt-{version}-with-dependencies.jar"),
-            format!("ktfmt-{version}.jar"),
+            jar_cache_name(version),
             None,
         ),
         RuntimeKind::Native => {
@@ -177,7 +177,7 @@ pub fn resolve(version: &str, platform: Platform, runtime: RuntimeKind) -> Resul
                 })?;
             (
                 format!("ktfmt-{}-{version}.{}", layout.asset, layout.archive_ext),
-                format!("ktfmt-{version}-{}{}", layout.asset, layout.exe_suffix),
+                native_cache_name(version, &layout),
                 Some(layout),
             )
         }
@@ -235,14 +235,17 @@ pub(crate) fn native_layout_for(os: &str, arch: &str) -> Option<NativeLayout> {
 
 /// Native release assets started with ktfmt 0.65.
 pub(crate) fn native_supported_for_version(version: &str) -> bool {
-    let mut parts = version.split('.');
-    match (
-        parts.next().and_then(|part| part.parse::<u32>().ok()),
-        parts.next().and_then(|part| part.parse::<u32>().ok()),
-    ) {
-        (Some(major), Some(minor)) => (major, minor) >= (0, 65),
-        _ => false,
-    }
+    super::major_minor(version).is_some_and(|version| version >= (0, 65))
+}
+
+/// Flat cache filename of the standalone JAR, shared with CLI pruning.
+pub(crate) fn jar_cache_name(version: &str) -> String {
+    format!("ktfmt-{version}.jar")
+}
+
+/// Flat cache filename of the native executable, shared with CLI pruning.
+pub(crate) fn native_cache_name(version: &str, layout: &NativeLayout) -> String {
+    format!("ktfmt-{version}-{}{}", layout.asset, layout.exe_suffix)
 }
 
 /// CLI policy accepts an unpinned release, while sharing coordination, receipts,
