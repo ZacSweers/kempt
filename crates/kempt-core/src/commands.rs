@@ -1249,7 +1249,7 @@ fn apply_partial_formatter_invocation_to_index(
     let tool = formatter.tool();
     let mut changed = BTreeSet::new();
     for rel in files {
-        let diff = git.staged_diff(rel, 0)?;
+        let diff = git.staged_diff(rel)?;
         let line_ranges = parse_added_line_ranges(&diff);
         if line_ranges.is_empty() {
             continue;
