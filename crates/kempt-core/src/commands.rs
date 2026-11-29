@@ -1158,25 +1158,33 @@ fn apply_rustfmt(
             }
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let listed: Vec<&Path> = stdout
+            let listed: Vec<&str> = stdout
                 .lines()
                 .map(str::trim)
                 .filter(|line| !line.is_empty())
-                .map(Path::new)
                 .collect();
             if listed.is_empty() && stderr.trim().is_empty() {
                 return Err(formatter_failure("cargo fmt", output));
             }
-            for path in listed {
+            for line in listed {
                 // rustfmt prints absolute paths, possibly through symlinks.
+                let path = Path::new(line);
                 let rel = path
                     .strip_prefix(repo_root)
-                    .or_else(|_| path.strip_prefix(&canonical_root))
-                    .map(Path::to_path_buf);
-                if let Ok(rel) = rel {
-                    if selected.contains(&rel) {
+                    .or_else(|_| path.strip_prefix(&canonical_root));
+                match rel {
+                    // Files outside the selection are not this check's concern.
+                    Ok(rel) => {
+                        if let Some(selected) = selected.get(&rel.to_path_buf()) {
+                            outcome.check_failed = true;
+                            outcome.changed.insert((*selected).clone());
+                        }
+                    }
+                    // Fail closed on output that is not a plain path, such as
+                    // "Incorrect newline style in <path>".
+                    Err(_) => {
                         outcome.check_failed = true;
-                        outcome.changed.insert(rel);
+                        formatters::append_line(&mut outcome.parse_errors, line);
                     }
                 }
             }
