@@ -1122,12 +1122,7 @@ fn apply_gradle_dependencies_sorter(
         outcome.check_failed = true;
     }
     outcome.changed.extend(run.changed);
-    if !run.errors.is_empty() {
-        if !outcome.parse_errors.is_empty() {
-            outcome.parse_errors.push('\n');
-        }
-        outcome.parse_errors.push_str(&run.errors);
-    }
+    formatters::append_line(&mut outcome.parse_errors, &run.errors);
     Ok(())
 }
 
@@ -1157,7 +1152,10 @@ fn apply_rustfmt(
             if !output.status.success() {
                 outcome.check_failed = true;
                 outcome.changed.insert(rel);
-                append_rustfmt_stderr(outcome, &output.stderr);
+                formatters::append_line(
+                    &mut outcome.parse_errors,
+                    String::from_utf8_lossy(&output.stderr).trim(),
+                );
             }
         }
     } else {
@@ -1196,18 +1194,6 @@ fn cargo_fmt_args(check: bool) -> Vec<OsString> {
     }
     args.push(OsString::from("--"));
     args
-}
-
-fn append_rustfmt_stderr(outcome: &mut FormatOutcome, stderr: &[u8]) {
-    let stderr = String::from_utf8_lossy(stderr);
-    let trimmed = stderr.trim();
-    if trimmed.is_empty() {
-        return;
-    }
-    if !outcome.parse_errors.is_empty() {
-        outcome.parse_errors.push('\n');
-    }
-    outcome.parse_errors.push_str(trimmed);
 }
 
 fn formatter_failure(tool: &str, output: std::process::Output) -> anyhow::Error {
@@ -1475,12 +1461,7 @@ fn merge_jvm_check_run(outcome: &mut FormatOutcome, repo_root: &Path, run: forma
         let rel = p.strip_prefix(repo_root).unwrap_or(p).to_path_buf();
         outcome.changed.insert(rel);
     }
-    if !run.stderr.is_empty() {
-        if !outcome.parse_errors.is_empty() {
-            outcome.parse_errors.push('\n');
-        }
-        outcome.parse_errors.push_str(&run.stderr);
-    }
+    formatters::append_line(&mut outcome.parse_errors, &run.stderr);
 }
 
 fn snapshot_files(files: &[PathBuf]) -> Result<Vec<(PathBuf, Vec<u8>)>> {

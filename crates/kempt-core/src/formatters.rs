@@ -245,13 +245,19 @@ impl CheckRun {
     fn merge(&mut self, other: CheckRun) {
         self.success &= other.success;
         self.paths.extend(other.paths);
-        if !other.stderr.is_empty() {
-            if !self.stderr.is_empty() {
-                self.stderr.push('\n');
-            }
-            self.stderr.push_str(&other.stderr);
-        }
+        append_line(&mut self.stderr, &other.stderr);
     }
+}
+
+/// Append `text` to `target` on a new line. Empty text is ignored.
+pub(crate) fn append_line(target: &mut String, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if !target.is_empty() {
+        target.push('\n');
+    }
+    target.push_str(text);
 }
 
 /// Check-mode counterpart to [`run`]. Captures stdout and stderr instead of
