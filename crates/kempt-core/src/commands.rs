@@ -11,7 +11,7 @@ use crate::gradle_dependencies;
 use crate::hook::{self, StagingCheck};
 use crate::license::SourceKind;
 use crate::paths::{self, Scope};
-use crate::pipeline::{self, Headers, PipelineReport};
+use crate::pipeline::{self, Headers};
 use crate::process_output::Capture;
 use anyhow::{anyhow, Context, Result};
 use globset::GlobSet;
@@ -919,6 +919,39 @@ impl ToolScopes {
     }
 }
 
+/// License header and whitespace settings for `rel`, or `None` when no
+/// in-process step applies.
+fn in_process_steps<'a>(
+    headers: &'a Headers,
+    whitespace: crate::whitespace::Options,
+    scopes: &ToolScopes,
+    rel: &Path,
+) -> Option<(Option<pipeline::HeaderArg<'a>>, crate::whitespace::Options)> {
+    // License-header insertion is determined by file kind (extension)
+    // plus the per-tool excludes list. Tool path scope (e.g. ktfmt's
+    // include/exclude) is intentionally *not* gating here: headers and
+    // formatter routing are separate concerns. A user can configure a
+    // global `[license-header]` without configuring `[ktfmt]` and
+    // still get headers in their kt files.
+    let header = SourceKind::from_path(rel).and_then(|kind| {
+        headers
+            .for_kind(kind)
+            .filter(|header| !header.is_excluded(rel))
+            .map(|header| (kind, header.rendered.as_str(), header.marker.as_str()))
+    });
+    // Whitespace passes only run if the file is in the whitespace tool's
+    // scope.
+    let whitespace = if scopes.matches_whitespace(rel) {
+        whitespace
+    } else {
+        crate::whitespace::Options::default()
+    };
+    if header.is_none() && !whitespace.strip_trailing && !whitespace.final_newline {
+        return None;
+    }
+    Some((header, whitespace))
+}
+
 fn apply_pipeline(
     config: &Config,
     repo_root: &Path,
@@ -928,62 +961,26 @@ fn apply_pipeline(
 ) -> Result<FormatOutcome> {
     let headers = Headers::build(config, repo_root, year)?;
     let ws_opts = crate::whitespace::Options::from(&config.whitespace);
-    let scopes = options.scopes;
-    let mut report = PipelineReport::default();
+    let mut outcome = FormatOutcome::default();
 
     for rel in files {
-        let abs = repo_root.join(rel);
-        let kind = SourceKind::from_path(rel);
-
-        // License-header insertion is determined by file kind (extension)
-        // plus the per-tool excludes list. Tool path scope (e.g. ktfmt's
-        // include/exclude) is intentionally *not* gating here: headers and
-        // formatter routing are separate concerns. A user can configure a
-        // global `[license-header]` without configuring `[ktfmt]` and
-        // still get headers in their kt files.
-        let header_arg = kind.and_then(|kind| {
-            headers.for_kind(kind).and_then(|h| {
-                if h.is_excluded(rel) {
-                    None
-                } else {
-                    Some((kind, h.rendered.as_str(), h.marker.as_str()))
-                }
-            })
-        });
-
-        // Whitespace passes only run if the file is in the whitespace tool's
-        // scope.
-        let effective_ws = if scopes.matches_whitespace(rel) {
-            ws_opts
-        } else {
-            crate::whitespace::Options::default()
-        };
-
-        // Skip files that wouldn't be touched by any in-process step.
-        if header_arg.is_none() && !effective_ws.strip_trailing && !effective_ws.final_newline {
+        let Some((header, whitespace)) = in_process_steps(&headers, ws_opts, options.scopes, rel)
+        else {
             continue;
-        }
-
+        };
+        let abs = repo_root.join(rel);
         let content =
             std::fs::read_to_string(&abs).with_context(|| format!("read {}", abs.display()))?;
-        let (new_content, file_report) =
-            pipeline::process_content(&content, header_arg, effective_ws);
-        if file_report.changed() {
-            report.record(rel, &file_report);
+        if let Some(new_content) = pipeline::process_content(&content, header, whitespace) {
             if !options.check {
                 std::fs::write(&abs, new_content)
                     .with_context(|| format!("write {}", abs.display()))?;
             }
+            outcome.changed.insert(rel.clone());
         }
     }
 
-    let mut outcome = FormatOutcome::default();
-    for p in report.changed {
-        outcome.changed.insert(p);
-    }
-    if options.check && !outcome.changed.is_empty() {
-        outcome.check_failed = true;
-    }
+    outcome.check_failed = options.check && !outcome.changed.is_empty();
     Ok(outcome)
 }
 
@@ -999,31 +996,13 @@ fn apply_partial_pipeline_to_index(
     let mut changed = BTreeSet::new();
 
     for rel in files {
-        let kind = SourceKind::from_path(rel);
-        let header_arg = kind.and_then(|kind| {
-            headers.for_kind(kind).and_then(|h| {
-                if h.is_excluded(rel) {
-                    None
-                } else {
-                    Some((kind, h.rendered.as_str(), h.marker.as_str()))
-                }
-            })
-        });
-        let effective_ws = if scopes.matches_whitespace(rel) {
-            ws_opts
-        } else {
-            crate::whitespace::Options::default()
-        };
-        if header_arg.is_none() && !effective_ws.strip_trailing && !effective_ws.final_newline {
+        let Some((header, whitespace)) = in_process_steps(&headers, ws_opts, scopes, rel) else {
             continue;
-        }
-
+        };
         let staged_contents = git.read_staged_file(rel)?;
         let content = String::from_utf8(staged_contents)
             .with_context(|| format!("staged file is not utf8: {}", rel.display()))?;
-        let (new_content, file_report) =
-            pipeline::process_content(&content, header_arg, effective_ws);
-        if file_report.changed() {
+        if let Some(new_content) = pipeline::process_content(&content, header, whitespace) {
             git.update_staged_file(rel, new_content.as_bytes())?;
             changed.insert(rel.clone());
         }
