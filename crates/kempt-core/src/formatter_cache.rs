@@ -9,7 +9,7 @@
 //!
 //! Downloads are abstracted behind [`Downloader`] so tests can fake them.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use std::fs;
 #[cfg(test)]
 use std::io::Write;
@@ -25,14 +25,10 @@ pub const GRADLE_DEPENDENCIES_SORTER_URL: &str =
     "https://repo1.maven.org/maven2/com/squareup/sort-gradle-dependencies-app/{v}/sort-gradle-dependencies-app-{v}-all.jar";
 
 use crate::cache::ktfmt::{self, Platform, RuntimeKind};
+use crate::config::NativeMode;
 #[cfg(test)]
 use ktfmt::ArchiveFormat as KtfmtArchiveFormat;
 type KtfmtNativeAsset = ktfmt::NativeLayout;
-
-#[cfg(test)]
-fn ktfmt_native_asset_for(os: &str, arch: &str) -> Option<KtfmtNativeAsset> {
-    ktfmt::native_layout_for(os, arch)
-}
 
 /// Native ktfmt layout for the CLI's existing host-selection policy.
 pub fn current_ktfmt_native_asset() -> Option<KtfmtNativeAsset> {
@@ -72,11 +68,6 @@ pub fn current_native_asset() -> Option<NativeAsset> {
     }
 }
 
-/// Whether ktfmt publishes native assets for `version`.
-pub fn ktfmt_native_supported_for_version(version: &str) -> bool {
-    ktfmt::native_supported_for_version(version)
-}
-
 /// Whether gjf publishes the given native asset for `version`. Native builds
 /// started in 1.20.0; linux-arm64 was added in 1.26.0.
 pub fn gjf_native_supported_for_version(version: &str, asset: &NativeAsset) -> bool {
@@ -99,57 +90,37 @@ pub enum GjfFlavor {
     Native(NativeAsset),
 }
 
-/// Outcome of choosing between native and jar for a particular ktfmt install.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KtfmtFlavor {
-    Jar,
-    Native(KtfmtNativeAsset),
+/// Decide whether to use the native binary or the jar for `version`,
+/// considering `mode` and what ktfmt publishes for this host.
+///
+/// `never` always picks the jar. `auto` picks native when published and
+/// falls back to the jar. `always` errors when native is not published.
+pub fn resolve_ktfmt_runtime(version: &str, mode: NativeMode) -> Result<RuntimeKind> {
+    if mode == NativeMode::Never {
+        return Ok(RuntimeKind::Jar);
+    }
+    if current_ktfmt_native_asset().is_some() && ktfmt::native_supported_for_version(version) {
+        return Ok(RuntimeKind::Native);
+    }
+    if mode == NativeMode::Always {
+        bail!("native ktfmt is not available for version {version} on this platform");
+    }
+    Ok(RuntimeKind::Jar)
 }
 
-/// Decide whether to use the native binary or the jar for `version`,
-/// considering the user's preference and what ktfmt publishes for this host.
-pub fn resolve_ktfmt_flavor(
-    version: &str,
-    prefer_native: bool,
-    require_native: bool,
-) -> Result<KtfmtFlavor> {
-    if prefer_native {
-        if let Some(asset) = current_ktfmt_native_asset() {
-            if ktfmt_native_supported_for_version(version) {
-                return Ok(KtfmtFlavor::Native(asset));
-            }
-        }
-        if require_native {
-            return Err(anyhow!(
-                "native ktfmt is not available for version {version} on this platform"
-            ));
+/// Decide whether to use the native binary or the jar for `version`, with
+/// the same `mode` rules as [`resolve_ktfmt_runtime`].
+pub fn resolve_gjf_flavor(version: &str, mode: NativeMode) -> Result<GjfFlavor> {
+    if mode == NativeMode::Never {
+        return Ok(GjfFlavor::Jar);
+    }
+    if let Some(asset) = current_native_asset() {
+        if gjf_native_supported_for_version(version, &asset) {
+            return Ok(GjfFlavor::Native(asset));
         }
     }
-    Ok(KtfmtFlavor::Jar)
-}
-
-/// Decide whether to use the native binary or the jar for `version`,
-/// considering the user's preference and what gjf publishes for this host.
-///
-/// `prefer_native = false` always picks the jar.
-/// `prefer_native = true` picks native when published, falls back to jar
-/// unless `require_native = true` (in which case we error).
-pub fn resolve_gjf_flavor(
-    version: &str,
-    prefer_native: bool,
-    require_native: bool,
-) -> Result<GjfFlavor> {
-    if prefer_native {
-        if let Some(asset) = current_native_asset() {
-            if gjf_native_supported_for_version(version, &asset) {
-                return Ok(GjfFlavor::Native(asset));
-            }
-        }
-        if require_native {
-            return Err(anyhow!(
-                "native gjf is not available for version {version} on this platform"
-            ));
-        }
+    if mode == NativeMode::Always {
+        bail!("native gjf is not available for version {version} on this platform");
     }
     Ok(GjfFlavor::Jar)
 }
@@ -212,27 +183,15 @@ impl Cache {
         ktfmt::ensure_for_cli(&artifact, &self.root, downloader)
     }
 
-    /// Install through the shared ktfmt lifecycle after the CLI selects native.
+    /// Install the native ktfmt for `platform` through the shared ktfmt
+    /// lifecycle. The CLI passes [`Platform::current`].
     pub fn ensure_ktfmt_native(
         &self,
         version: &str,
-        asset: &KtfmtNativeAsset,
+        platform: Platform,
         downloader: &dyn Downloader,
     ) -> Result<PathBuf> {
-        let (os, arch) = match asset.asset {
-            "macos-aarch64" => ("macos", "aarch64"),
-            "linux-x86_64" => ("linux", "x86_64"),
-            "windows-x86_64" => ("windows", "x86_64"),
-            _ => return Err(anyhow!("unsupported ktfmt native asset: {}", asset.asset)),
-        };
-        let artifact = ktfmt::resolve(
-            version,
-            Platform {
-                os: os.into(),
-                arch: arch.into(),
-            },
-            RuntimeKind::Native,
-        )?;
+        let artifact = ktfmt::resolve(version, platform, RuntimeKind::Native)?;
         ktfmt::ensure_for_cli(&artifact, &self.root, downloader)
     }
 
@@ -480,13 +439,7 @@ mod tests {
         assert_eq!(
             c.ktfmt_native_path(
                 "0.65",
-                &KtfmtNativeAsset {
-                    asset: "macos-aarch64",
-                    archive_ext: "tar.gz",
-                    executable_name: "ktfmt",
-                    exe_suffix: "",
-                    format: KtfmtArchiveFormat::TarGz,
-                }
+                &ktfmt::native_layout_for("macos", "aarch64").unwrap()
             ),
             PathBuf::from("/c/ktfmt-0.65-macos-aarch64")
         );
@@ -530,16 +483,12 @@ mod tests {
     fn ensure_ktfmt_native_uses_release_asset_url_and_chmods() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::new(dir.path().to_path_buf());
-        let asset = KtfmtNativeAsset {
-            asset: "macos-aarch64",
-            archive_ext: "tar.gz",
-            executable_name: "ktfmt",
-            exe_suffix: "",
-            format: KtfmtArchiveFormat::TarGz,
-        };
+        let asset = ktfmt::native_layout_for("macos", "aarch64").unwrap();
         let dl = FakeDownloader::new(fake_ktfmt_archive(&asset, b"native-bytes"));
 
-        let path = cache.ensure_ktfmt_native("0.65", &asset, &dl).unwrap();
+        let path = cache
+            .ensure_ktfmt_native("0.65", platform("macos", "aarch64"), &dl)
+            .unwrap();
 
         let calls = dl.calls.borrow();
         assert_eq!(
@@ -560,16 +509,12 @@ mod tests {
     fn ensure_ktfmt_native_windows_includes_exe_suffix() {
         let dir = tempfile::tempdir().unwrap();
         let cache = Cache::new(dir.path().to_path_buf());
-        let asset = KtfmtNativeAsset {
-            asset: "windows-x86_64",
-            archive_ext: "zip",
-            executable_name: "ktfmt.exe",
-            exe_suffix: ".exe",
-            format: KtfmtArchiveFormat::Zip,
-        };
+        let asset = ktfmt::native_layout_for("windows", "x86_64").unwrap();
         let dl = FakeDownloader::new(fake_ktfmt_archive(&asset, b"native-bytes"));
 
-        let path = cache.ensure_ktfmt_native("0.65", &asset, &dl).unwrap();
+        let path = cache
+            .ensure_ktfmt_native("0.65", platform("windows", "x86_64"), &dl)
+            .unwrap();
 
         assert!(path.ends_with("ktfmt-0.65-windows-x86_64.exe"));
         assert!(dl.calls.borrow()[0]
@@ -681,67 +626,66 @@ mod tests {
         assert!(!gjf_native_supported_for_version("1", &asset));
     }
 
+    fn platform(os: &str, arch: &str) -> Platform {
+        Platform {
+            os: os.into(),
+            arch: arch.into(),
+        }
+    }
+
     #[test]
     fn ktfmt_native_supported_from_0_65() {
-        assert!(!ktfmt_native_supported_for_version("0.64"));
-        assert!(ktfmt_native_supported_for_version("0.65"));
-        assert!(ktfmt_native_supported_for_version("0.65.1"));
-        assert!(!ktfmt_native_supported_for_version("garbage"));
+        assert!(!ktfmt::native_supported_for_version("0.64"));
+        assert!(ktfmt::native_supported_for_version("0.65"));
+        assert!(ktfmt::native_supported_for_version("0.65.1"));
+        assert!(!ktfmt::native_supported_for_version("garbage"));
     }
 
     #[test]
     fn ktfmt_native_assets_match_the_0_65_release_platforms() {
-        assert_eq!(
-            ktfmt_native_asset_for("macos", "aarch64").unwrap().asset,
-            "macos-aarch64"
-        );
-        assert_eq!(
-            ktfmt_native_asset_for("linux", "x86_64").unwrap().asset,
-            "linux-x86_64"
-        );
-        assert_eq!(
-            ktfmt_native_asset_for("windows", "x86_64").unwrap().asset,
-            "windows-x86_64"
-        );
-        assert!(ktfmt_native_asset_for("linux", "aarch64").is_none());
-        assert!(ktfmt_native_asset_for("macos", "x86_64").is_none());
+        let asset = |os, arch| ktfmt::native_layout_for(os, arch).map(|layout| layout.asset);
+        assert_eq!(asset("macos", "aarch64"), Some("macos-aarch64"));
+        assert_eq!(asset("linux", "x86_64"), Some("linux-x86_64"));
+        assert_eq!(asset("windows", "x86_64"), Some("windows-x86_64"));
+        assert_eq!(asset("linux", "aarch64"), None);
+        assert_eq!(asset("macos", "x86_64"), None);
     }
 
     #[test]
-    fn resolve_ktfmt_flavor_returns_jar_when_native_disabled() {
-        let flavor = resolve_ktfmt_flavor("0.65", false, false).unwrap();
-        assert_eq!(flavor, KtfmtFlavor::Jar);
+    fn resolve_ktfmt_runtime_returns_jar_when_native_disabled() {
+        let runtime = resolve_ktfmt_runtime("0.65", NativeMode::Never).unwrap();
+        assert_eq!(runtime, RuntimeKind::Jar);
     }
 
     #[test]
-    fn resolve_ktfmt_flavor_falls_back_for_old_version() {
-        let flavor = resolve_ktfmt_flavor("0.64", true, false).unwrap();
-        assert_eq!(flavor, KtfmtFlavor::Jar);
+    fn resolve_ktfmt_runtime_falls_back_for_old_version() {
+        let runtime = resolve_ktfmt_runtime("0.64", NativeMode::Auto).unwrap();
+        assert_eq!(runtime, RuntimeKind::Jar);
     }
 
     #[test]
-    fn resolve_ktfmt_flavor_require_errors_when_unavailable() {
-        let err = resolve_ktfmt_flavor("0.64", true, true).unwrap_err();
+    fn resolve_ktfmt_runtime_require_errors_when_unavailable() {
+        let err = resolve_ktfmt_runtime("0.64", NativeMode::Always).unwrap_err();
         assert!(format!("{err:#}").contains("native ktfmt is not available"));
     }
 
     #[test]
     fn resolve_gjf_flavor_returns_jar_when_native_disabled() {
-        let flavor = resolve_gjf_flavor("1.28.0", false, false).unwrap();
+        let flavor = resolve_gjf_flavor("1.28.0", NativeMode::Never).unwrap();
         assert_eq!(flavor, GjfFlavor::Jar);
     }
 
     #[test]
     fn resolve_gjf_flavor_falls_back_to_jar_for_old_version() {
-        // Pre-1.20: even with prefer_native, falls back.
-        let flavor = resolve_gjf_flavor("1.19.0", true, false).unwrap();
+        // Pre-1.20: even with `auto`, falls back.
+        let flavor = resolve_gjf_flavor("1.19.0", NativeMode::Auto).unwrap();
         assert_eq!(flavor, GjfFlavor::Jar);
     }
 
     #[test]
     fn resolve_gjf_flavor_require_errors_when_unavailable() {
-        // Force a version with no native build; require_native should error.
-        let err = resolve_gjf_flavor("1.19.0", true, true).unwrap_err();
+        // Force a version with no native build; `always` should error.
+        let err = resolve_gjf_flavor("1.19.0", NativeMode::Always).unwrap_err();
         assert!(format!("{err:#}").contains("not available"));
     }
 

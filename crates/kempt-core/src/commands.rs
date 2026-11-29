@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Subcommand implementations. Glue between the lower-level modules.
 
+use crate::cache::ktfmt::{self, Platform, RuntimeKind};
 use crate::command_args;
 use crate::config::{Config, Gjf, HookMode, Ktfmt, NativeMode, ToolSource};
-use crate::formatter_cache::{Cache, Downloader, GjfFlavor, KtfmtFlavor};
+use crate::formatter_cache::{Cache, Downloader, GjfFlavor};
 use crate::formatters;
 use crate::git::GitContext;
 use crate::gradle_dependencies;
@@ -546,11 +547,9 @@ pub fn keep_paths_for_config(config: &Config, repo_root: &Path, cache: &Cache) -
     if let Some(kt) = &config.ktfmt {
         if let ToolSource::Cached(v) = kt.source(repo_root) {
             keep.push(cache.ktfmt_path(&v));
-            if kt.native != NativeMode::Never {
+            if kt.native != NativeMode::Never && ktfmt::native_supported_for_version(&v) {
                 if let Some(asset) = crate::formatter_cache::current_ktfmt_native_asset() {
-                    if crate::formatter_cache::ktfmt_native_supported_for_version(&v) {
-                        keep.push(cache.ktfmt_native_path(&v, &asset));
-                    }
+                    keep.push(cache.ktfmt_native_path(&v, &asset));
                 }
             }
         }
@@ -612,18 +611,16 @@ fn ensure_ktfmt_artifact(
     cache: &Cache,
     downloader: &dyn Downloader,
 ) -> Result<formatters::Invoker> {
-    let prefer = !matches!(kt.native, NativeMode::Never);
-    let require = matches!(kt.native, NativeMode::Always);
-    match crate::formatter_cache::resolve_ktfmt_flavor(version, prefer, require)? {
-        KtfmtFlavor::Jar => {
-            let path = cache.ensure_ktfmt(version, downloader)?;
-            Ok(formatters::Invoker::Jar(path))
-        }
-        KtfmtFlavor::Native(asset) => {
-            let path = cache.ensure_ktfmt_native(version, &asset, downloader)?;
-            Ok(formatters::Invoker::Native(path))
-        }
-    }
+    Ok(
+        match crate::formatter_cache::resolve_ktfmt_runtime(version, kt.native)? {
+            RuntimeKind::Jar => formatters::Invoker::Jar(cache.ensure_ktfmt(version, downloader)?),
+            RuntimeKind::Native => formatters::Invoker::Native(cache.ensure_ktfmt_native(
+                version,
+                Platform::current(),
+                downloader,
+            )?),
+        },
+    )
 }
 
 /// Resolve a [`Ktfmt`] config to either a JVM jar or native binary.
@@ -635,7 +632,7 @@ fn resolve_ktfmt_invoker(
 ) -> Result<formatters::Invoker> {
     match kt.source(repo_root) {
         ToolSource::Cached(version) => ensure_ktfmt_artifact(&version, kt, cache, downloader),
-        ToolSource::Local(path) => resolve_local_invoker("ktfmt", path),
+        ToolSource::Local(path) => local_invoker("ktfmt", path),
     }
 }
 
@@ -646,18 +643,14 @@ fn ensure_gjf_artifact(
     cache: &Cache,
     downloader: &dyn Downloader,
 ) -> Result<formatters::Invoker> {
-    let prefer = !matches!(g.native, NativeMode::Never);
-    let require = matches!(g.native, NativeMode::Always);
-    match crate::formatter_cache::resolve_gjf_flavor(version, prefer, require)? {
-        GjfFlavor::Jar => {
-            let path = cache.ensure_gjf_jar(version, downloader)?;
-            Ok(formatters::Invoker::Jar(path))
-        }
-        GjfFlavor::Native(asset) => {
-            let path = cache.ensure_gjf_native(version, &asset, downloader)?;
-            Ok(formatters::Invoker::Native(path))
-        }
-    }
+    Ok(
+        match crate::formatter_cache::resolve_gjf_flavor(version, g.native)? {
+            GjfFlavor::Jar => formatters::Invoker::Jar(cache.ensure_gjf_jar(version, downloader)?),
+            GjfFlavor::Native(asset) => {
+                formatters::Invoker::Native(cache.ensure_gjf_native(version, &asset, downloader)?)
+            }
+        },
+    )
 }
 
 /// Resolve a [`Gjf`] config to an [`formatters::Invoker`] (either a jar or
@@ -671,22 +664,23 @@ fn resolve_gjf_invoker(
 ) -> Result<formatters::Invoker> {
     match g.source(repo_root) {
         ToolSource::Cached(version) => ensure_gjf_artifact(&version, g, cache, downloader),
-        ToolSource::Local(path) => resolve_local_invoker("gjf", path),
+        ToolSource::Local(path) => local_invoker("gjf", path),
     }
 }
 
-fn resolve_local_invoker(tool: &str, path: PathBuf) -> Result<formatters::Invoker> {
+/// Invoke an artifact on disk. The file extension decides how: `.jar` runs
+/// via java, and anything else runs as a native binary.
+fn local_invoker(tool: &str, path: PathBuf) -> Result<formatters::Invoker> {
     if !path.exists() {
         anyhow::bail!("{tool} binary not found: {}", path.display());
     }
-    // Detect by file extension: `.jar` runs via java, anything else is
-    // treated as a native binary.
-    let is_jar = path.extension().and_then(|e| e.to_str()) == Some("jar");
-    Ok(if is_jar {
-        formatters::Invoker::Jar(path)
-    } else {
-        formatters::Invoker::Native(path)
-    })
+    Ok(
+        if path.extension().and_then(|e| e.to_str()) == Some("jar") {
+            formatters::Invoker::Jar(path)
+        } else {
+            formatters::Invoker::Native(path)
+        },
+    )
 }
 
 fn resolve_gradle_dependencies_sorter_invoker(
@@ -701,18 +695,7 @@ fn resolve_gradle_dependencies_sorter_invoker(
         }
         ToolSource::Local(path) => path,
     };
-    if !path.exists() {
-        anyhow::bail!(
-            "Gradle Dependencies Sorter binary not found: {}",
-            path.display()
-        );
-    }
-    let is_jar = path.extension().and_then(|e| e.to_str()) == Some("jar");
-    Ok(if is_jar {
-        formatters::Invoker::Jar(path)
-    } else {
-        formatters::Invoker::Native(path)
-    })
+    local_invoker("Gradle Dependencies Sorter", path)
 }
 
 /// Outcome of `kempt vendor`. `entries` lists newly-copied artifacts;
@@ -748,46 +731,43 @@ pub fn run_vendor(
         .with_context(|| format!("create {}", abs_target.display()))?;
 
     let mut outcome = VendorOutcome::default();
-
-    if let Some(kt) = &config.ktfmt {
-        match kt.source(repo_root) {
-            ToolSource::Cached(v) => {
-                let invoker = ensure_ktfmt_artifact(&v, kt, cache, downloader)?;
-                let src = invoker.artifact_path().to_path_buf();
-                let entry = copy_into("ktfmt", &v, &src, &abs_target, target_dir)?;
+    // Copies the artifact `ensure` returns for a cached tool, or records a
+    // vendored tool as skipped.
+    let mut vendor = |tool: &'static str,
+                      source: ToolSource,
+                      ensure: &dyn Fn(&str) -> Result<PathBuf>|
+     -> Result<()> {
+        match source {
+            ToolSource::Cached(version) => {
+                let src = ensure(&version)?;
+                let entry = copy_into(tool, &version, &src, &abs_target, target_dir)?;
                 outcome.entries.push(entry);
             }
-            ToolSource::Local(_) => outcome.skipped.push("ktfmt"),
+            ToolSource::Local(_) => outcome.skipped.push(tool),
         }
+        Ok(())
+    };
+
+    // ktfmt and gjf vendor whichever artifact the config resolves to (jar or
+    // native). The cache filename already encodes the flavor.
+    if let Some(kt) = &config.ktfmt {
+        vendor("ktfmt", kt.source(repo_root), &|v| {
+            Ok(ensure_ktfmt_artifact(v, kt, cache, downloader)?
+                .artifact_path()
+                .to_path_buf())
+        })?;
     }
     if let Some(g) = &config.gjf {
-        match g.source(repo_root) {
-            ToolSource::Cached(v) => {
-                // Vendor whichever artifact this config resolves to (jar or
-                // native). Filename in the cache already encodes the flavor.
-                let invoker = ensure_gjf_artifact(&v, g, cache, downloader)?;
-                let src = invoker.artifact_path().to_path_buf();
-                let entry = copy_into("gjf", &v, &src, &abs_target, target_dir)?;
-                outcome.entries.push(entry);
-            }
-            ToolSource::Local(_) => outcome.skipped.push("gjf"),
-        }
+        vendor("gjf", g.source(repo_root), &|v| {
+            Ok(ensure_gjf_artifact(v, g, cache, downloader)?
+                .artifact_path()
+                .to_path_buf())
+        })?;
     }
     if let Some(g) = &config.gradle_dependencies_sorter {
-        match g.source(repo_root) {
-            ToolSource::Cached(v) => {
-                let src = cache.ensure_gradle_dependencies_sorter(&v, downloader)?;
-                let entry = copy_into(
-                    "gradle-dependencies-sorter",
-                    &v,
-                    &src,
-                    &abs_target,
-                    target_dir,
-                )?;
-                outcome.entries.push(entry);
-            }
-            ToolSource::Local(_) => outcome.skipped.push("gradle-dependencies-sorter"),
-        }
+        vendor("gradle-dependencies-sorter", g.source(repo_root), &|v| {
+            cache.ensure_gradle_dependencies_sorter(v, downloader)
+        })?;
     }
 
     Ok(outcome)
@@ -3411,7 +3391,7 @@ diff --git a/Foo.java b/Foo.java\n\
         let binary = dir.path().join("ktfmt");
         std::fs::write(&binary, b"binary").unwrap();
 
-        let invoker = resolve_local_invoker("ktfmt", binary.clone()).unwrap();
+        let invoker = local_invoker("ktfmt", binary.clone()).unwrap();
 
         assert!(matches!(invoker, formatters::Invoker::Native(path) if path == binary));
     }
