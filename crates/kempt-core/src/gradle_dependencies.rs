@@ -106,13 +106,7 @@ fn run_cli(
         if output.status.success() {
             continue;
         }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = formatters::filter_jvm_noise(&String::from_utf8_lossy(&output.stderr));
-        let details = [stdout.trim(), stderr.trim()]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let details = formatters::output_details(&output);
         if details.is_empty() {
             errors.push(format!("exit {}", output.status.code().unwrap_or(-1)));
         } else {

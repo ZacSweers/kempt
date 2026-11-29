@@ -6,7 +6,7 @@ use crate::cache::ktfmt::{self, Platform, RuntimeKind};
 use crate::command_args;
 use crate::config::{Config, Gjf, HookMode, Ktfmt, NativeMode, ToolSource};
 use crate::formatter_cache::{Cache, Downloader, GjfFlavor};
-use crate::formatters;
+use crate::formatters::{self, ArgfileSyntax};
 use crate::git::GitContext;
 use crate::gradle_dependencies;
 use crate::hook::{self, StagingCheck};
@@ -1039,11 +1039,17 @@ fn apply_jvm_formatters(
             let invoker = invoker.with_context(repo_root, options.capture);
             let base = formatters::ktfmt_args(kt.style, options.check, kt.editorconfig);
             if options.check {
-                let run = formatters::run_ktfmt_argfile_check("ktfmt", &invoker, base, &kt_files)?;
+                let run = formatters::check_files(
+                    "ktfmt",
+                    &invoker,
+                    ArgfileSyntax::Lines,
+                    base,
+                    &kt_files,
+                )?;
                 merge_jvm_check_run(outcome, repo_root, run);
             } else {
                 let before = snapshot_files(&kt_files)?;
-                formatters::run_ktfmt_argfile("ktfmt", &invoker, base, &kt_files)?;
+                formatters::run_files("ktfmt", &invoker, ArgfileSyntax::Lines, base, &kt_files)?;
                 merge_format_changes(outcome, repo_root, before)?;
             }
         }
@@ -1055,11 +1061,23 @@ fn apply_jvm_formatters(
             let invoker = invoker.with_context(repo_root, options.capture);
             let base = formatters::gjf_args(g.style, options.check);
             if options.check {
-                let run = formatters::run_argfile_check("gjf", &invoker, base, &java_files)?;
+                let run = formatters::check_files(
+                    "gjf",
+                    &invoker,
+                    ArgfileSyntax::Whitespace,
+                    base,
+                    &java_files,
+                )?;
                 merge_jvm_check_run(outcome, repo_root, run);
             } else {
                 let before = snapshot_files(&java_files)?;
-                formatters::run_argfile("gjf", &invoker, base, &java_files)?;
+                formatters::run_files(
+                    "gjf",
+                    &invoker,
+                    ArgfileSyntax::Whitespace,
+                    base,
+                    &java_files,
+                )?;
                 merge_format_changes(outcome, repo_root, before)?;
             }
         }
@@ -1178,13 +1196,7 @@ fn cargo_fmt_args(check: bool) -> Vec<OsString> {
 
 fn formatter_failure(tool: &str, output: std::process::Output) -> anyhow::Error {
     let code = output.status.code().unwrap_or(-1);
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let details = [stdout.trim(), stderr.trim()]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let details = formatters::output_details(&output);
     if details.is_empty() {
         anyhow!("{tool} failed (exit {code})")
     } else {
@@ -1268,7 +1280,7 @@ fn apply_partial_formatter_invocation_to_index(
                 tmp.flush()
                     .with_context(|| format!("flush staged contents for {}", rel.display()))?;
                 let temp_file = [tmp.path().to_path_buf()];
-                formatters::run_argfile(tool, invoker, args, &temp_file)?;
+                formatters::run_files(tool, invoker, ArgfileSyntax::Whitespace, args, &temp_file)?;
                 std::fs::read(tmp.path())
                     .with_context(|| format!("read partial {tool} output for {}", rel.display()))
             })(),
