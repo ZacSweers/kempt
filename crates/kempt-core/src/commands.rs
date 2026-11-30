@@ -801,7 +801,7 @@ fn copy_into(
 /// `.github/workflows/bump-starter-versions.yml` workflow scrapes the latest
 /// releases weekly and opens a PR bumping these constants. Format must stay
 /// `pub const NAME: &str = "x.y.z";` exactly so the workflow's regex hits.
-pub const STARTER_KTFMT_VERSION: &str = "0.65";
+pub const STARTER_KTFMT_VERSION: &str = "0.65.1";
 pub const STARTER_GJF_VERSION: &str = "2.0.0";
 pub const STARTER_GRADLE_DEPENDENCIES_SORTER_VERSION: &str = "0.21.0";
 
