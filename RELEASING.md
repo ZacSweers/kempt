@@ -30,7 +30,7 @@ The script handles the full process:
 5. Commits and pushes to `main`.
 6. Tags and pushes the version tag, which triggers the release workflow.
 7. Watches the release workflow until it finishes.
-8. Prompts to publish `kempt-core` first, then `kempt-fmt`, to crates.io. The CLI package depends on the published library version.
+8. After the workflow succeeds, automatically publishes `kempt-core` first, then `kempt-fmt`, to crates.io. The CLI package depends on the published library version.
 
 ### Prerequisites
 
@@ -38,7 +38,7 @@ The script handles the full process:
 - `CHANGELOG.md` has an `[Unreleased]` section and, when using a bump flag, at
   least one stable `## [x.y.z]` release heading after it.
 - `gh` CLI installed and authenticated.
-- `cargo login` already run, if you want to publish to crates.io.
+- `cargo login` already run for crates.io publishing.
 
 ## Upgrading cargo-dist
 

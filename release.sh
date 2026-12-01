@@ -196,12 +196,10 @@ fi
 echo "Release workflow succeeded"
 
 # --- crates.io ---
-read -rp "Publish to crates.io? [Y/n] " reply
-if [[ -z "$reply" || "$reply" =~ ^[Yy] ]]; then
-  echo "Publishing to crates.io"
-  cargo publish -p kempt-core --allow-dirty
-  cargo publish -p kempt-fmt --allow-dirty
-fi
+echo "Publishing to crates.io"
+# kempt-fmt depends on the published kempt-core version.
+cargo publish -p kempt-core --allow-dirty
+cargo publish -p kempt-fmt --allow-dirty
 
 echo
 echo "Done. Released ${TAG}"
