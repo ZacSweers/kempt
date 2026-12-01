@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.5.0]
+
+_2026-12-01_
+
 - Split the reusable APIs into `kempt-core`. Keep `kempt-fmt` as the CLI package that installs `kempt`.
 
 - Expose ktfmt release metadata and checksum-verified installs with shared download coordination, cache repair, and an optional HTTP client for Rust embedding.
