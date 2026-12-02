@@ -4,7 +4,7 @@ default-members = [".", "crates/kempt-core"]
 resolver = "2"
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/ZacSweers/kempt"
@@ -14,7 +14,7 @@ rust-version = "1.75"
 [workspace.dependencies]
 anyhow = "1.0.102"
 tempfile = "3.27.0"
-kempt-core = { path = "crates/kempt-core", version = "=0.5.0", default-features = false }
+kempt-core = { path = "crates/kempt-core", version = "=0.6.0", default-features = false }
 
 [package]
 # The installed binary is `kempt`. The short package name is taken on crates.io.
